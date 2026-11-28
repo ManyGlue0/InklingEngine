@@ -66,6 +66,7 @@ fn main() -> Result<()> {
         }
         Some("inspect") if args.len() > 1 => inspect(&args[1]),
         Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
+        Some("validate") if args.len() > 2 && std::path::Path::new(&args[2]).join("positions.npy").exists() => validate_deep(&args[1], &args[2]),
         Some("validate") if args.len() > 2 && args.iter().any(|a| a == "--prefill") => validate_prefill(&args[1], &args[2]),
         Some("validate") if args.len() > 2 => validate(&args[1], &args[2]),
         Some("gemmtest") if args.len() > 1 => gemmtest(&args[1]),
@@ -92,7 +93,7 @@ fn main() -> Result<()> {
              usage:\n\
              \x20 inkling serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY] [--model-id NAME]\n\
              \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--repeat-last-n N]\n\
-             \x20               [--reasoning-budget N] [--cors] [--insecure-no-auth] [--parallel N]\n\
+             \x20               [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--parallel N]\n\
              \x20 --parallel N serves up to N requests at once (1 to 8; each gets --ctx / N of the context)\n\
              \x20 serve on an address other machines can reach (--host 0.0.0.0) needs --api-key KEY (or\n\
              \x20 INKLING_API_KEY), or --insecure-no-auth to serve without one\n\
@@ -409,7 +410,7 @@ fn rendertest(cases: &str) -> Result<()> {
 
 /// OpenAI-compatible server: inkling serve <model> [--host H] [--port P] [--ctx N] [--api-key K] [--temp T]
 /// [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--mmproj FILE] [--model-id NAME]
-/// [--reasoning-budget N] (unlimited by default) [--cors] [--insecure-no-auth]
+/// [--reasoning-budget N] (unlimited by default) [--no-loop-guard] [--cors] [--insecure-no-auth]
 fn serve(model: &str, flags: &[String]) -> Result<()> {
     let get = |name: &str| flags.iter().position(|a| a == name).and_then(|i| flags.get(i + 1)).cloned();
     let num = |name: &str| -> Result<Option<f64>> { get(name).map(|v| v.parse::<f64>().map_err(|e| anyhow::anyhow!("{name}: {e}"))).transpose() };
@@ -445,6 +446,7 @@ fn serve(model: &str, flags: &[String]) -> Result<()> {
         defaults: d,
         mmproj: get("--mmproj"),
         reasoning_budget,
+        loop_guard: !flags.iter().any(|a| a == "--no-loop-guard"),
     };
     inkling_server::serve(model, opts)
 }
@@ -879,6 +881,49 @@ fn kl_top1(ours: &[f32], reference: &[f32]) -> (f64, bool) {
 
 /// Replay a refdump prompt token by token; compare every layer output (l_out-<slot>) and the logits.
 /// Batched prefill of the whole dump prompt; KL / top-1 of every position's logits against the reference.
+/// Long-prompt validation against a `refdump --every S` dump (logits only at sampled positions and the last 32):
+/// prefill all but the last 32 tokens (rows compared at the sampled positions), then decode the last 32 one by one.
+fn validate_deep(model: &str, dump: &str) -> Result<()> {
+    use inkling_core::npy;
+    let dir = std::path::Path::new(dump);
+    let toks: Vec<u32> = npy::read(dir.join("tokens.npy"))?.data.iter().map(|&v| v as u32).collect();
+    let pos: Vec<usize> = npy::read(dir.join("positions.npy"))?.data.iter().map(|&v| v as usize).collect();
+    let ref_logits = npy::read(dir.join("logits.npy"))?;
+    let nvr = ref_logits.shape[1];
+    let t_n = toks.len();
+    let tail = 32.min(t_n - 1);
+    let mut eng = inkling_engine::Engine::load(model, (t_n + 64).next_power_of_two().max(4096))?;
+    let nv = eng.cfg.n_vocab_unpadded;
+    let row_of = |t: usize| pos.binary_search(&t).ok();
+    let mut res: Vec<(usize, f64, bool, &str)> = Vec::new();
+    eng.prefill_each(&toks[..t_n - tail], &mut |t, row| {
+        if let Some(i) = row_of(t) {
+            let (kl, top1) = kl_top1(row, &ref_logits.data[i * nvr..i * nvr + nv]);
+            res.push((t, kl, top1, "prefill"));
+        }
+    })?;
+    for t in t_n - tail..t_n {
+        let row = eng.step(toks[t], t, None)?;
+        if let Some(i) = row_of(t) {
+            let (kl, top1) = kl_top1(&row, &ref_logits.data[i * nvr..i * nvr + nv]);
+            res.push((t, kl, top1, "decode"));
+        }
+    }
+    // mean KL per depth band
+    let bands = [0usize, 1024, 4096, 8192, 16384, 32768, 65536, 131072, usize::MAX];
+    for w in bands.windows(2) {
+        for kind in ["prefill", "decode"] {
+            let v: Vec<&(usize, f64, bool, &str)> = res.iter().filter(|r| r.0 >= w[0] && r.0 < w[1] && r.3 == kind).collect();
+            if v.is_empty() { continue; }
+            let mean = v.iter().map(|r| r.1).sum::<f64>() / v.len() as f64;
+            let worst = v.iter().map(|r| r.1).fold(0.0, f64::max);
+            let agree = v.iter().filter(|r| r.2).count();
+            println!("{kind:>7} positions {:>6}..{:<6} n={:4}  mean KL {mean:.5}  max {worst:.4}  top-1 {agree}/{}", w[0], w[1].min(t_n), v.len(), v.len());
+        }
+    }
+    Ok(())
+}
+
 fn validate_prefill(model: &str, dump: &str) -> Result<()> {
     use inkling_core::npy;
     let dir = std::path::Path::new(dump);

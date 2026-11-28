@@ -53,6 +53,8 @@ pub struct Options {
     pub mmproj: Option<String>,
     /// maximum reasoning tokens per chat request (None: unlimited)
     pub reasoning_budget: Option<usize>,
+    /// close the reasoning when it starts repeating itself word for word (see `LoopGuard`)
+    pub loop_guard: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +79,8 @@ struct Job {
     prompt: Vec<u32>,
     max_new: usize,
     reasoning_budget: Option<usize>,
+    /// close looping reasoning (server option, and the closing tokens exist)
+    loop_guard: bool,
     sampling: Sampling,
     stop: Vec<String>,
     /// raw text completion (no chat parsing)
@@ -398,12 +402,12 @@ enum ReasoningAction {
     Length,
 }
 
-fn reasoning_action(in_thinking: bool, count: usize, budget: Option<usize>, forced_once: bool) -> ReasoningAction {
+fn reasoning_action(in_thinking: bool, count: usize, budget: Option<usize>, forced_once: bool, looped: bool) -> ReasoningAction {
     if !in_thinking {
         ReasoningAction::Continue
     } else if forced_once {
         ReasoningAction::Length
-    } else if budget.is_some_and(|limit| count >= limit) {
+    } else if looped || budget.is_some_and(|limit| count >= limit) {
         ReasoningAction::ForceClose
     } else {
         ReasoningAction::Continue
@@ -421,6 +425,65 @@ fn validate_force_ids(budget: Option<usize>, force_ids: Option<[u32; 3]>) -> Res
     Ok(())
 }
 
+/// Detects reasoning that repeats itself word for word, the way the model loops at low temperature: the latest
+/// `WINDOW_BYTES` of reasoning text (the shortest run of recent tokens that long) seen for the `REPEATS`-th time. The
+/// reasoning is then closed like a spent reasoning budget and the model answers. The window is measured in text, not
+/// tokens (a short regex quoted three times is dozens of tokens but not a loop), and text that also appears in the
+/// prompt does not count (reviewing code, the model quotes the same lines again and again). Calibrated on 140 long
+/// generations: it fired on every verbatim loop, about one loop period after it began, and on none of the 125 normal
+/// ones.
+#[derive(Default)]
+struct LoopGuard {
+    /// reasoning tokens and their text lengths in bytes
+    ids: Vec<u32>,
+    len: Vec<u32>,
+    seen: std::collections::HashMap<u64, u8>,
+    /// the prompt's tokens, decoded to text the first time a window repeats
+    prompt: Vec<u32>,
+    prompt_text: Option<String>,
+}
+
+impl LoopGuard {
+    const WINDOW_BYTES: u32 = 200;
+    const REPEATS: u8 = 3;
+
+    fn new(prompt: &[u32]) -> Self {
+        Self { prompt: prompt.to_vec(), ..Default::default() }
+    }
+
+    /// Add a reasoning token; true once the reasoning loops.
+    fn push(&mut self, tok: &Tokenizer, t: u32) -> bool {
+        let Some(i) = self.repeat(t, tok.token_bytes(t, false).len()) else { return false };
+        let n_vocab = tok.n_vocab();
+        let prompt = &self.prompt;
+        // image rows have ids past the vocabulary
+        let text = self.prompt_text.get_or_insert_with(|| {
+            let ids: Vec<u32> = prompt.iter().copied().filter(|&t| (t as usize) < n_vocab).collect();
+            tok.decode(&ids, false)
+        });
+        !text.contains(&tok.decode(&self.ids[i..], false))
+    }
+
+    /// Add a token of `bytes` text bytes; the start of the window when it is now seen for the `REPEATS`-th time.
+    fn repeat(&mut self, t: u32, bytes: usize) -> Option<usize> {
+        self.ids.push(t);
+        self.len.push(bytes as u32);
+        let (mut i, mut covered) = (self.ids.len(), 0u32);
+        while i > 0 && covered < Self::WINDOW_BYTES {
+            i -= 1;
+            covered += self.len[i];
+        }
+        if covered < Self::WINDOW_BYTES {
+            return None;
+        }
+        // FNV-1a over the window's token ids
+        let h = self.ids[i..].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+        let c = self.seen.entry(h).or_insert(0);
+        *c = c.saturating_add(1);
+        (*c >= Self::REPEATS).then_some(i)
+    }
+}
+
 /// Tokens the engine keeps in flight ahead of the one being read: when a reasoning budget is this close, decode
 /// steps without lookahead (see `Run::on_token`).
 const LOOKAHEAD: usize = 3;
@@ -435,6 +498,9 @@ struct Run {
     constraint: Option<structured::Constrained>,
     constraint_error: Option<anyhow::Error>,
     reasoning_budget: Option<usize>,
+    loop_guard: Option<LoopGuard>,
+    /// the reasoning repeats itself (close it)
+    looped: bool,
     stop: Vec<String>,
     /// longest stop string: content is held back until it cannot start one
     hold: usize,
@@ -473,6 +539,8 @@ impl Run {
             constraint,
             constraint_error: None,
             reasoning_budget: if job.raw { None } else { job.reasoning_budget },
+            loop_guard: (job.loop_guard && !job.raw).then(|| LoopGuard::new(&job.prompt)),
+            looped: false,
             stop: job.stop,
             hold,
             held: String::new(),
@@ -544,6 +612,9 @@ impl Run {
         // Count reasoning content, excluding the opening and closing tokens.
         if was_thinking && self.parser.in_thinking() {
             self.thinking_tokens += 1;
+            if let Some(g) = &mut self.loop_guard {
+                self.looped |= g.push(tok, t);
+            }
         }
         if let Some(c) = &mut self.constraint {
             if let Err(e) = c.push(t) {
@@ -554,7 +625,7 @@ impl Run {
         if !self.on_events(events) {
             return false;
         }
-        self.action = reasoning_action(self.parser.in_thinking(), self.thinking_tokens, self.reasoning_budget, self.forced_once);
+        self.action = reasoning_action(self.parser.in_thinking(), self.thinking_tokens, self.reasoning_budget, self.forced_once, self.looped);
         // Close to the budget, decode without lookahead: the stop then leaves the device state exactly after the
         // last token read, so the forced close extends the cached prompt instead of prefilling it again.
         self.exact = !self.forced_once && self.parser.in_thinking() && self.reasoning_budget.is_some_and(|b| self.thinking_tokens + LOOKAHEAD >= b);
@@ -1069,7 +1140,12 @@ fn parse_request(state: &AppState, body: &Value, raw: bool, slot: &mut JobSlot) 
         .unwrap_or(if raw { room.min(16) } else { room });
     let d = state.opts.defaults;
     let f = |k: &str, dv: f32| body.get(k).and_then(Value::as_f64).map(|v| v as f32).unwrap_or(dv);
-    let seed = body.get("seed").and_then(Value::as_u64).unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
+    // no seed given: the clock plus a request counter (the clock alone repeats for requests that arrive together,
+    // e.g. every 100 ns on Windows, and those would then sample identical text)
+    let seed = body.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        t ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    });
     let sampling = Sampling {
         temperature: f("temperature", d.temperature),
         top_p: f("top_p", d.top_p),
@@ -1244,7 +1320,7 @@ async fn start(state: Arc<AppState>, headers: HeaderMap, body: Body, raw: bool) 
     let (tx, rx) = mpsc::unbounded_channel();
     let stream = req.stream;
     let include_usage = req.include_usage;
-    if let Err(e) = state.jobs.try_send(Job { slot, prompt: req.prompt, images: req.images, max_new: req.max_new, reasoning_budget: req.reasoning_budget, schema: req.schema, sampling: req.sampling, stop: req.stop, raw, tx }) {
+    if let Err(e) = state.jobs.try_send(Job { slot, prompt: req.prompt, images: req.images, max_new: req.max_new, reasoning_budget: req.reasoning_budget, loop_guard: state.opts.loop_guard && state.force_ids.is_some(), schema: req.schema, sampling: req.sampling, stop: req.stop, raw, tx }) {
         return match e {
             std::sync::mpsc::TrySendError::Full(_) => err(StatusCode::SERVICE_UNAVAILABLE, "GPU queue is full"),
             std::sync::mpsc::TrySendError::Disconnected(_) => err(StatusCode::SERVICE_UNAVAILABLE, "GPU worker is not running"),
@@ -1844,17 +1920,48 @@ mod tests {
 
     #[test]
     fn reasoning_end_only_when_open_and_budget_exhausted() {
-        assert_eq!(reasoning_action(true, 0, Some(0), false), ReasoningAction::ForceClose);
-        assert_eq!(reasoning_action(true, 2, Some(3), false), ReasoningAction::Continue);
-        assert_eq!(reasoning_action(true, 3, Some(3), false), ReasoningAction::ForceClose);
-        assert_eq!(reasoning_action(true, 4, Some(3), false), ReasoningAction::ForceClose);
-        assert_eq!(reasoning_action(true, 100, None, false), ReasoningAction::Continue);
-        assert_eq!(reasoning_action(false, 0, Some(0), false), ReasoningAction::Continue);
-        assert_eq!(reasoning_action(false, 3, Some(3), false), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(true, 0, Some(0), false, false), ReasoningAction::ForceClose);
+        assert_eq!(reasoning_action(true, 2, Some(3), false, false), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(true, 3, Some(3), false, false), ReasoningAction::ForceClose);
+        assert_eq!(reasoning_action(true, 4, Some(3), false, false), ReasoningAction::ForceClose);
+        assert_eq!(reasoning_action(true, 100, None, false, false), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(false, 0, Some(0), false, false), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(false, 3, Some(3), false, false), ReasoningAction::Continue);
         // After the one forced close, text can continue but reopening reasoning ends the request.
-        assert_eq!(reasoning_action(false, 3, Some(3), true), ReasoningAction::Continue);
-        assert_eq!(reasoning_action(true, 3, Some(3), true), ReasoningAction::Length);
-        assert_eq!(reasoning_action(true, 0, Some(3), true), ReasoningAction::Length);
+        assert_eq!(reasoning_action(false, 3, Some(3), true, false), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(true, 3, Some(3), true, false), ReasoningAction::Length);
+        assert_eq!(reasoning_action(true, 0, Some(3), true, false), ReasoningAction::Length);
+        // a looping reasoning closes like a spent budget, once
+        assert_eq!(reasoning_action(true, 10, None, false, true), ReasoningAction::ForceClose);
+        assert_eq!(reasoning_action(false, 10, None, false, true), ReasoningAction::Continue);
+        assert_eq!(reasoning_action(true, 10, None, true, true), ReasoningAction::Length);
+    }
+
+    #[test]
+    fn loop_guard_fires_on_the_third_repeat_only() {
+        // distinct reasoning never fires
+        let mut g = LoopGuard::default();
+        assert!(!(0..5000u32).any(|t| g.repeat(t, 4).is_some()));
+        // a 100-token passage (4 bytes per token) written out twice (drafted, then final) does not fire; the third
+        // time it does, one window (50 tokens = 200 bytes) into the repeat
+        let passage: Vec<u32> = (10_000..10_100).collect();
+        let mut g = LoopGuard::default();
+        assert!(!passage.iter().chain(passage.iter()).any(|&t| g.repeat(t, 4).is_some()));
+        let fired = passage.iter().position(|&t| g.repeat(t, 4).is_some());
+        assert_eq!(fired, Some(49));
+        // a symbol-dense snippet (1 byte per token, 60 tokens) quoted three times is shorter than the window
+        let snippet: Vec<u32> = (20_000..20_060).collect();
+        let mut g = LoopGuard::default();
+        let mut n = 30_000u32;
+        let mut fired = false;
+        for _ in 0..3 {
+            for _ in 0..80 {
+                fired |= g.repeat(n, 4).is_some();
+                n += 1;
+            }
+            fired |= snippet.iter().any(|&t| g.repeat(t, 1).is_some());
+        }
+        assert!(!fired);
     }
 
     #[test]

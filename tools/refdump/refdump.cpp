@@ -1,10 +1,12 @@
 // refdump: run the reference llama.cpp on a prompt and dump named intermediate tensors as .npy files.
 //
-//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|q8_0] [--special]
+//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|q8_0] [--special] [--every S]
 //
 // Writes:
 //   outdir/tokens.npy           int32 [n_tokens]
 //   outdir/logits.npy           f32   [n_tokens, n_vocab]   (every position)
+//   --every S (long prompts): no tensor dumps, the prompt is decoded in chunks of 2048 and logits are kept only at
+//   positions i % S == 0 and the last 32; logits.npy is then [n_kept, n_vocab] and positions.npy lists them
 //   outdir/<tensor-name>.npy    f32   ggml shape reversed (numpy row-major), for every graph tensor matching regex
 //   outdir/manifest.tsv         name, ggml type, ne0..ne3
 // The whole prompt goes in one ubatch, so every tensor name (e.g. "l_out-17") appears exactly once.
@@ -115,6 +117,7 @@ int main(int argc, char ** argv) {
     int n_ctx = 4096;
     std::string kv = "f16";
     bool special = false;
+    int every = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -131,6 +134,7 @@ int main(int argc, char ** argv) {
         else if (a == "-c") n_ctx = std::stoi(next());
         else if (a == "--kv") kv = next();
         else if (a == "--special") special = true;
+        else if (a == "--every") every = std::stoi(next());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (model.empty()) { fprintf(stderr, "usage: refdump -m model.gguf -o outdir [-p text|-f file] [-r regex]\n"); return 1; }
@@ -156,13 +160,50 @@ int main(int argc, char ** argv) {
 
     auto cp = llama_context_default_params();
     cp.n_ctx = n_ctx;
-    cp.n_batch = cp.n_ubatch = std::max(nt, 32);
+    cp.n_batch = cp.n_ubatch = every > 0 ? 2048 : std::max(nt, 32);
+    if (every > 0) cp.n_ubatch = 256;
+    if (every > 0) st.re = std::regex("^$");
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.type_k = cp.type_v = kv == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
     cp.cb_eval = eval_cb;
     cp.cb_eval_user_data = &st;
     llama_context * ctx = llama_init_from_model(mdl, cp);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+
+    if (every > 0) {
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        std::vector<int32_t> pos;
+        std::vector<float> logits;
+        llama_batch b = llama_batch_init(2048, 0, 1);
+        for (int c0 = 0; c0 < nt; c0 += 2048) {
+            const int n = std::min(2048, nt - c0);
+            for (int j = 0; j < n; ++j) {
+                const int i = c0 + j;
+                b.token[j] = toks[i];
+                b.pos[j] = i;
+                b.n_seq_id[j] = 1;
+                b.seq_id[j][0] = 0;
+                b.logits[j] = (i % every == 0 || i >= nt - 32) ? 1 : 0;
+            }
+            b.n_tokens = n;
+            if (llama_decode(ctx, b) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
+            for (int j = 0; j < n; ++j) {
+                if (!b.logits[j]) continue;
+                pos.push_back(c0 + j);
+                const float * l = llama_get_logits_ith(ctx, j);
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+        }
+        write_npy(fs::path(outdir) / "logits.npy", "<f4", logits.data(), sizeof(float), {(int) pos.size(), n_vocab});
+        write_npy(fs::path(outdir) / "positions.npy", "<i4", pos.data(), sizeof(int32_t), {(int) pos.size()});
+        std::vector<int32_t> ti(toks.begin(), toks.end());
+        write_npy(fs::path(outdir) / "tokens.npy", "<i4", ti.data(), sizeof(int32_t), {nt});
+        fprintf(stderr, "refdump: %d tokens, logits at %zu positions to %s\n", nt, pos.size(), outdir.c_str());
+        llama_batch_free(b);
+        llama_free(ctx);
+        llama_model_free(mdl);
+        return 0;
+    }
 
     llama_batch b = llama_batch_init(nt, 0, 1);
     for (int i = 0; i < nt; ++i) {

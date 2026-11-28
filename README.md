@@ -389,6 +389,7 @@ Server flags:
 | `--insecure-no-auth` | off (serve a reachable `--host` without a key) |
 | `--cors` | off (let browser pages on other origins call the API) |
 | `--reasoning-budget N` | unlimited (default for `thinking_token_budget`) |
+| `--no-loop-guard` | loop guard on (see `thinking_token_budget` below) |
 | `--model-id NAME` | the file name |
 | `--temp`, `--top-p`, `--top-k`, `--min-p` | `0.8`, `0.95`, `40`, `0.05` |
 | `--repeat-penalty`, `--repeat-last-n` | `1.0`, `64` |
@@ -404,7 +405,10 @@ Server flags:
   - `reasoning_effort` (`none`/`low`/`medium`/`high`/`max` or a number in 0–0.99; default 0.9);
   - `thinking_token_budget`: the most reasoning tokens before the server closes the reasoning and the model answers
     (default `--reasoning-budget`, unlimited). It is closed at most once per request; reasoning that resumes after
-    that ends the request with `finish_reason: "length"`;
+    that ends the request with `finish_reason: "length"`. The reasoning is also closed this way when it starts
+    repeating itself word for word, which the model can do at low temperatures (0 to 0.2) on long, open-ended tasks
+    (the loop guard; `--no-loop-guard` turns it off). Reasoning that wanders without repeating is left alone: for agent
+    and coding work, `reasoning_effort` `medium` or `low` thinks much less than the default;
   - `response_format`: `json_schema` (the answer follows `json_schema.schema`) or `json_object` (any JSON object),
     enforced by token masking with [llguidance](https://github.com/guidance-ai/llguidance). The reasoning stays
     free; the constraint applies to the answer, which then ends the turn. An unusable schema is a 400.
