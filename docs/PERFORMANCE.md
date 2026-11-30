@@ -1,6 +1,6 @@
 # Performance and correctness
 
-All numbers: v0.5.0 on an RTX 3090 (24 GB), Windows 11, single stream unless stated, default KV cache (`q6:q5`).
+All numbers: v0.5.x on an RTX 3090 (24 GB), Windows 11, single stream unless stated, default KV cache (`q6`).
 
 ## Correctness
 
@@ -22,15 +22,15 @@ largest file (the cost of the quant itself); the KL column checks this engine ag
 
 | file | size | quality (KLD, top-1) | KL vs llama.cpp, decode / prefill | decode | prompt, 8k |
 |---|---|---|---|---|---|
-| UD-Q4_K_XL | 16.4 GiB | 0.0107, 98.0% | 0.0047 / 0.0048 | 128 tok/s | 4,176 tok/s |
-| UD-Q4_K_M | 15.5 GiB | 0.0108, 97.9% | 0.0048 / 0.0048 | 128 tok/s | 4,086 tok/s |
-| UD-IQ4_XS | 14.7 GiB | 0.0109, 97.7% | 0.0049 / 0.0049 | 131 tok/s | 4,041 tok/s |
-| UD-Q3_K_XL | 12.7 GiB | 0.0174, 96.3% | 0.0042 / 0.0025 | 139 tok/s | 3,855 tok/s |
-| UD-IQ3_XXS | 10.9 GiB | 0.0269, 94.7% | 0.0040 / 0.0049 | 152 tok/s | 3,551 tok/s |
-| UD-Q2_K_XL | 8.5 GiB | 0.0595, 91.6% | 0.0042 / 0.0054 | 163 tok/s | 3,439 tok/s |
-| UD-IQ2_XXS | 7.9 GiB | 0.0726, 90.6% | 0.0060 / 0.0052 | 165 tok/s | 3,422 tok/s |
-| UD-IQ1_M | 7.5 GiB | 0.0867, 90.2% | 0.0042 / 0.0055 | 167 tok/s | 3,298 tok/s |
-| UD-IQ1_S | 7.2 GiB | 0.0911, 89.4% | 0.0064 / 0.0044 | 168 tok/s | 3,397 tok/s |
+| UD-Q4_K_XL | 16.4 GiB | 0.0107, 98.0% | 0.0037 / 0.0037 | 128 tok/s | 4,176 tok/s |
+| UD-Q4_K_M | 15.5 GiB | 0.0108, 97.9% | 0.0037 / 0.0037 | 128 tok/s | 4,086 tok/s |
+| UD-IQ4_XS | 14.7 GiB | 0.0109, 97.7% | 0.0033 / 0.0036 | 131 tok/s | 4,041 tok/s |
+| UD-Q3_K_XL | 12.7 GiB | 0.0174, 96.3% | 0.0041 / 0.0029 | 139 tok/s | 3,855 tok/s |
+| UD-IQ3_XXS | 10.9 GiB | 0.0269, 94.7% | 0.0036 / 0.0044 | 152 tok/s | 3,551 tok/s |
+| UD-Q2_K_XL | 8.5 GiB | 0.0595, 91.6% | 0.0037 / 0.0047 | 163 tok/s | 3,439 tok/s |
+| UD-IQ2_XXS | 7.9 GiB | 0.0726, 90.6% | 0.0055 / 0.0063 | 165 tok/s | 3,422 tok/s |
+| UD-IQ1_M | 7.5 GiB | 0.0867, 90.2% | 0.0046 / 0.0053 | 167 tok/s | 3,298 tok/s |
+| UD-IQ1_S | 7.2 GiB | 0.0911, 89.4% | 0.0044 / 0.0038 | 168 tok/s | 3,397 tok/s |
 
 AtomicChat AD files ([AtomicChat/Inkling-2-Mini-GGUF](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)) give
 each tensor its own type: the experts carry the compression and attention stays Q8_0. Quality is AtomicChat's
@@ -38,16 +38,16 @@ measurement against BF16.
 
 | file | size | quality (KLD, top-1) | KL vs llama.cpp, decode / prefill | decode | prompt, 8k |
 |---|---|---|---|---|---|
-| AD-Q5_K | 17.8 GiB | 0.0052, 97.1% | 0.0036 / 0.0052 | 123 tok/s | 3,462 tok/s |
-| AD-Q4_K | 15.4 GiB | 0.0080, 96.3% | 0.0046 / 0.0051 | 132 tok/s | 3,502 tok/s |
-| AD-IQ4_XS | 14.0 GiB | 0.0101, 95.8% | 0.0067 / 0.0056 | 141 tok/s | 3,286 tok/s |
-| AD-IQ3_S | 12.4 GiB | 0.0205, 94.2% | 0.0053 / 0.0061 | 138 tok/s | 3,296 tok/s |
-| AD-IQ3_XXS | 11.7 GiB | 0.0271, 93.3% | 0.0037 / 0.0048 | 147 tok/s | 3,449 tok/s |
+| AD-Q5_K | 17.8 GiB | 0.0052, 97.1% | 0.0039 / 0.0046 | 123 tok/s | 3,462 tok/s |
+| AD-Q4_K | 15.4 GiB | 0.0080, 96.3% | 0.0051 / 0.0048 | 132 tok/s | 3,502 tok/s |
+| AD-IQ4_XS | 14.0 GiB | 0.0101, 95.8% | 0.0050 / 0.0040 | 141 tok/s | 3,286 tok/s |
+| AD-IQ3_S | 12.4 GiB | 0.0205, 94.2% | 0.0060 / 0.0052 | 138 tok/s | 3,296 tok/s |
+| AD-IQ3_XXS | 11.7 GiB | 0.0271, 93.3% | 0.0057 / 0.0064 | 147 tok/s | 3,449 tok/s |
 | AD-IQ2_S | 10.8 GiB | 0.047, 91.3% | – | 149 tok/s | 3,405 tok/s |
 | AD-IQ2_XXS | 9.7 GiB | 0.084, 88.5% | – | 155 tok/s | 3,445 tok/s |
-| AD-IQ2_M | 8.1 GiB | 0.130, 85.7% | 0.0068 / 0.0088 | 162 tok/s | 3,553 tok/s |
+| AD-IQ2_M | 8.1 GiB | 0.130, 85.7% | 0.0061 / 0.0094 | 162 tok/s | 3,553 tok/s |
 | AD-IQ2_XXS-Q2 | 7.4 GiB | 0.158, 84.3% | – | 165 tok/s | 3,576 tok/s |
-| AD-IQ1_M | 6.8 GiB | 0.236, 81.1% | 0.0075 / 0.0103 | 164 tok/s | 3,402 tok/s |
+| AD-IQ1_M | 6.8 GiB | 0.236, 81.1% | 0.0107 / 0.0162 | 164 tok/s | 3,402 tok/s |
 | AD-IQ1_S | 6.4 GiB | 0.278, 79.5% | – | 165 tok/s | 3,449 tok/s |
 
 The four files marked – have no reference dump yet; they pass `chaintest`, and their tuned kernels give the same
@@ -64,26 +64,27 @@ f16 rings. `--kv` picks the format (`--kv-k` / `--kv-v`, or `K:V`, for keys and 
 |---|---|---|---|---|
 | `q4` | 9 KiB | 0.0090 / 0.0061 | 96.5% | 376k |
 | `q5` | 11 KiB | 0.0060 / 0.0041 | 97.7% | ~305k |
-| `q6:q5` (default) | 12 KiB | 0.0052 / 0.0036 | 96.9% | 282k |
-| `q6` | 13 KiB | 0.0047 / 0.0034 | 97.4% | ~260k |
+| `q6:q5` | 12 KiB | 0.0052 / 0.0036 | 96.9% | 282k |
+| `q6` (default) | 13 KiB | 0.0047 / 0.0034 | 97.4% | 262k |
 | `q8` | 17 KiB | 0.0041 / 0.0028 | 97.6% | ~200k |
 | `f16` | 32 KiB | 0 | 100% | ~100k |
 
 Measured with `inkling kvstudy` on 2,048 positions of real text; the context column is the largest that fits with
 21.3 GiB of free VRAM. Any perturbation of the cache, even rounding the f16 values again, already gives KL ≈
-0.003–0.004: the model amplifies tiny differences through its 48 passes. `q8` sits at that floor and `q6` just above
-it. The 5-bit values of the default cost little: at 128k tokens q6:q5 scores 0.0040 against q6's 0.0038. Against
-llama.cpp on the 873-token prompt the difference reads larger (UD-Q4_K_XL 0.0047 vs 0.0038, UD-Q3_K_XL 0.0042 vs
-0.0041, top-1 agreement the same), on a metric that rounding changes alone move by up to 30%. `--kv q6` keeps the
-v0.4 cache. Quantized caches are also faster to read at long context: decode attention runs on int8 tensor cores.
+0.003–0.004: the model amplifies tiny differences through its 48 passes. `q8` sits at that floor and `q6`, the default,
+just above it. `q6:q5` stores the values at 5 bits and holds 8% more context. Against the f16 cache it scores a little
+worse at every depth (0.0036 against q6's 0.0034 at 32k tokens, 0.0040 against 0.0038 at 128k). Against llama.cpp on
+the 873-token prompt the metric is too noisy to separate the two file by file: q6 is closer on 10 of 16 files and
+about 5% closer on average (UD-Q4_K_XL 0.0037 vs 0.0047, UD-IQ1_S 0.0044 vs 0.0064, but AD-IQ1_M 0.0107 vs 0.0075).
+`q6:q5` was the default in v0.5.0; it is opt-in since v0.5.1. Quantized caches are also faster to read at long context: decode attention runs on int8 tensor cores.
 
 Decode at depth, UD-Q4_K_XL (prompt speed is for the segment that ends at that depth):
 
 | depth | prompt | decode |
 |---|---|---|
-| 32k | 3,680 tok/s | 113 tok/s |
-| 128k | 2,284 tok/s | 97 tok/s |
-| 272k | 1,320 tok/s | 80 tok/s |
+| 32k | 3,724 tok/s | 112 tok/s |
+| 128k | 2,265 tok/s | 96 tok/s |
+| 256k | 1,299 tok/s | 76 tok/s |
 | 368k (`--kv q4`, filled in one go) | 1,426 tok/s | 80 tok/s |
 
 ## Speculative decoding

@@ -93,14 +93,15 @@ fn main() -> Result<()> {
              usage:\n\
              \x20 inkling serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY] [--model-id NAME]\n\
              \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--repeat-last-n N]\n\
-             \x20               [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--parallel N]\n\
+             \x20               [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--parallel N] [--silent]\n\
+             \x20 serve prints a line per finished request (speed, cached tokens, draft acceptance); --silent turns it off\n\
              \x20 --parallel N serves up to N requests at once (1 to 8; each gets --ctx / N of the context)\n\
              \x20 --ctx takes 131072, 128k or 1M; the limit is 1M per stream, so --parallel 4 --ctx 4M gives 4 x 1M\n\
              \x20 serve on an address other machines can reach (--host 0.0.0.0) needs --api-key KEY (or\n\
              \x20 INKLING_API_KEY), or --insecure-no-auth to serve without one\n\
              \x20 inkling generate <model.gguf> <prompt> [max_tokens]\n\
              \x20 inkling bench <model.gguf> [--ctx N] [--fill 0,128k,512k,1M] [--kv q4,q6] [--gen N]\n\
-             \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type, default q6:q5; K:V such\n\
+             \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type, default q6; K:V such\n\
              \x20 as q8:q4 sets keys and values separately) and --offload auto|off|all|N (MoE layers kept in\n\
              \x20 system RAM and run on the CPU when the GPU is too small; default auto), and --draft PATH\n\
              \x20 (speculative decoding: a DFlash2 folder or a DSpark .gguf) with --draft-n N (tokens drafted per\n\
@@ -412,7 +413,7 @@ fn rendertest(cases: &str) -> Result<()> {
 
 /// OpenAI-compatible server: inkling serve <model> [--host H] [--port P] [--ctx N] [--api-key K] [--temp T]
 /// [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--mmproj FILE] [--model-id NAME]
-/// [--reasoning-budget N] (unlimited by default) [--no-loop-guard] [--cors] [--insecure-no-auth]
+/// [--reasoning-budget N] (unlimited by default) [--no-loop-guard] [--cors] [--insecure-no-auth] [--silent]
 fn serve(model: &str, flags: &[String]) -> Result<()> {
     let get = |name: &str| flags.iter().position(|a| a == name).and_then(|i| flags.get(i + 1)).cloned();
     let num = |name: &str| -> Result<Option<f64>> { get(name).map(|v| v.parse::<f64>().map_err(|e| anyhow::anyhow!("{name}: {e}"))).transpose() };
@@ -449,6 +450,7 @@ fn serve(model: &str, flags: &[String]) -> Result<()> {
         mmproj: get("--mmproj"),
         reasoning_budget,
         loop_guard: !flags.iter().any(|a| a == "--no-loop-guard"),
+        log: !flags.iter().any(|a| a == "--silent"),
     };
     inkling_server::serve(model, opts)
 }

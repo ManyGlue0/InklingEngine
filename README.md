@@ -19,8 +19,8 @@ RTX 3090 (24 GB), `Inkling-2-Mini-UD-Q4_K_XL.gguf`, Windows 11:
 |---|---|---|
 | Decode | 47–50 tok/s | **128 tok/s** |
 | Prompt processing, 2k / 8k tokens | ~1,350 tok/s (512 tokens) | **4,390 / 4,180 tok/s** |
-| Context on one 24 GB card | 32k (~22 GB) | **282k** tokens (default KV), **376k** with `--kv q4`, 1M with CPU offload |
-| Decode at 128k / 272k tokens of context | | **97 / 80 tok/s** |
+| Context on one 24 GB card | 32k (~22 GB) | **262k** tokens (default KV), **376k** with `--kv q4`, 1M with CPU offload |
+| Decode at 128k / 256k tokens of context | | **96 / 76 tok/s** |
 | With the DFlash2 drafter (code) | | **172 tok/s** |
 | 4 parallel requests | | **252 tok/s** in total |
 
@@ -66,8 +66,8 @@ command; the server's flags and API are in [docs/SERVER.md](docs/SERVER.md).
 - **OpenAI-compatible server:** `/v1/chat/completions` (streaming or not) and `/v1/completions`, with reasoning
   (`reasoning_content`, `reasoning_effort`, a thinking budget), tool calls, structured output (`json_schema`), image
   input, prompt caching, and API-key protection for non-local addresses. [Reference](docs/SERVER.md).
-- **Long context:** only 8 of the 48 passes keep a growing cache, stored at 6 bits for keys and 5 for values by
-  default (12 KiB per token, near-lossless). `--kv q4|q5|q6|q8|f16` trades size for precision.
+- **Long context:** only 8 of the 48 passes keep a growing cache, stored at 6 bits by default (13 KiB per token,
+  near-lossless). `--kv q4|q5|q6|q8|f16` trades size for precision.
   [KV formats](docs/PERFORMANCE.md#kv-cache).
 - **Speculative decoding:** `--draft` with the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or
   DSpark drafter makes decoding up to 1.5× faster on code, with the same output distribution.

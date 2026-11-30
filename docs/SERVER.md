@@ -8,8 +8,8 @@ OpenAI client or chat UI at it.
 | flag | default |
 |---|---|
 | `--host`, `--port` | `127.0.0.1`, `8080` |
-| `--ctx N` | `131072`. Takes `128k` or `1M` too. All on the GPU of a 24 GB card: up to ~282k (~376k with `--kv q4`); beyond that, up to 1M per stream, some experts move to the CPU |
-| `--kv q4\|q5\|q6\|q8\|f16`, `--kv-k`, `--kv-v` | `q6:q5` (KV cache type; `K:V` such as `q8:q4` sets keys and values separately; also on `generate` and `bench`) |
+| `--ctx N` | `131072`. Takes `128k` or `1M` too. All on the GPU of a 24 GB card: up to ~262k (~376k with `--kv q4`); beyond that, up to 1M per stream, some experts move to the CPU |
+| `--kv q4\|q5\|q6\|q8\|f16`, `--kv-k`, `--kv-v` | `q6` (KV cache type; `K:V` such as `q8:q4` sets keys and values separately; also on `generate` and `bench`) |
 | `--offload auto\|off\|all\|N` | `auto` (MoE layers run on the CPU only when VRAM is short) |
 | `--mmproj FILE` | none (enables image input) |
 | `--draft PATH`, `--draft-n N` | none, `3` (speculative decoding; also on `generate` and `bench`) |
@@ -20,6 +20,7 @@ OpenAI client or chat UI at it.
 | `--reasoning-budget N` | unlimited (default for `thinking_token_budget`) |
 | `--no-loop-guard` | loop guard on (see `thinking_token_budget`) |
 | `--model-id NAME` | the file name |
+| `--silent` | off (the console shows a line per finished request: local time, prompt and output speed, cached tokens, finish reason, and with `--draft` the drafted tokens accepted) |
 | `--temp`, `--top-p`, `--top-k`, `--min-p` | `0.8`, `0.95`, `40`, `0.05` |
 | `--repeat-penalty`, `--repeat-last-n` | `1.0`, `64` |
 

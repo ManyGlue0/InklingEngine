@@ -96,12 +96,12 @@ impl KvType {
             _ => anyhow::bail!("unknown KV cache type `{s}` (expected q4, q5, q6, q8 or f16)"),
         })
     }
-    /// K and V types from INKLING_KV (both), INKLING_KV_K / INKLING_KV_V (each); default q6 keys, q5 values (KV
-    /// study: the same KL against an f16 cache as q6:q6, 12 instead of 13 KiB per token)
+    /// K and V types from INKLING_KV (both), INKLING_KV_K / INKLING_KV_V (each); default q6 for both (q6:q5 saves
+    /// 1 KiB per token but reads measurably further from the reference llama.cpp)
     pub fn from_env() -> Result<(Self, Self)> {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| Self::parse(&v)).transpose();
         let both = get("INKLING_KV")?;
-        Ok((get("INKLING_KV_K")?.or(both).unwrap_or(KvType::Q6), get("INKLING_KV_V")?.or(both).unwrap_or(KvType::Q5)))
+        Ok((get("INKLING_KV_K")?.or(both).unwrap_or(KvType::Q6), get("INKLING_KV_V")?.or(both).unwrap_or(KvType::Q6)))
     }
 }
 

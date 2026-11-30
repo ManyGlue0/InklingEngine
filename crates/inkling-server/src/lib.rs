@@ -13,7 +13,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use axum::Router;
@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use futures_util::{FutureExt, StreamExt};
 use inkling_core::chat::{self, Event};
 use inkling_core::{Gguf, Tokenizer};
-use inkling_engine::{EMBED_TOKEN_BASE, Engine, Image, ImageEmbed, Sampling};
+use inkling_engine::{EMBED_TOKEN_BASE, Engine, Image, ImageEmbed, Sampling, SpecStats};
 
 mod structured;
 use serde_json::{Value, json};
@@ -55,6 +55,8 @@ pub struct Options {
     pub reasoning_budget: Option<usize>,
     /// close the reasoning when it starts repeating itself word for word (see `LoopGuard`)
     pub loop_guard: bool,
+    /// print a line per finished request on the console (speed, cache reuse, speculative acceptance); off with --silent
+    pub log: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,6 +261,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
     let wtok = tok.clone();
     let n_ctx_req = opts.n_ctx;
     let mmproj = opts.mmproj.clone();
+    let log = opts.log;
     let gpu_thread = std::thread::Builder::new().name("inkling-gpu".into()).spawn(move || {
         let eng = Engine::load(&model_path, n_ctx_req).and_then(|mut e| {
             if let Some(m) = &mmproj {
@@ -271,9 +274,9 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
                 let geom = eng.vision().map(|v| (v.patch, v.merge));
                 let _ = ready_tx.send(Ok((eng.n_ctx, eng.n_streams(), geom)));
                 if eng.n_streams() > 1 {
-                    worker_parallel(&mut eng, &wtok, jobs_rx, force_ids);
+                    worker_parallel(&mut eng, &wtok, jobs_rx, force_ids, log);
                 } else {
-                    worker(&mut eng, &wtok, jobs_rx, force_ids);
+                    worker(&mut eng, &wtok, jobs_rx, force_ids, log);
                 }
             }
             Err(e) => {
@@ -340,15 +343,122 @@ impl EmbedCache {
 }
 
 /// GPU worker: one job at a time.
-fn worker(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Receiver<Job>, force_ids: Option<[u32; 3]>) {
+fn worker(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Receiver<Job>, force_ids: Option<[u32; 3]>, log: bool) {
     let mut embeds = EmbedCache::default();
     let mut guidance: Option<Result<structured::Guidance, String>> = None;
     while let Ok(job) = jobs.recv() {
         let tx = job.tx.clone();
         let Some(constraint) = job_constraint(&mut guidance, tok, &job) else { continue };
-        if let Err(e) = run_job(eng, tok, &mut embeds, job, force_ids, constraint) {
-            let _ = tx.send(Out::Error(format!("{e:#}")));
+        if let Err(e) = run_job(eng, tok, &mut embeds, job, force_ids, constraint, log) {
+            fail(&tx, &e, log);
         }
+    }
+}
+
+/// Report a failed request to its client (and on the console unless --silent).
+fn fail(tx: &mpsc::UnboundedSender<Out>, e: &anyhow::Error, log: bool) {
+    if log {
+        println!("[{}] request failed: {e:#}", timestamp());
+    }
+    let _ = tx.send(Out::Error(format!("{e:#}")));
+}
+
+/// Local wall-clock time for the console log, as "2026-11-30 15:42:07".
+fn timestamp() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct WinTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(t: *mut WinTime);
+        }
+        let mut t = WinTime::default();
+        unsafe { GetLocalTime(&mut t) };
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+    }
+    #[cfg(not(windows))]
+    {
+        #[repr(C)]
+        struct Tm {
+            sec: i32,
+            min: i32,
+            hour: i32,
+            mday: i32,
+            mon: i32,
+            year: i32,
+            wday: i32,
+            yday: i32,
+            isdst: i32,
+            gmtoff: std::ffi::c_long,
+            zone: *const std::ffi::c_char,
+        }
+        unsafe extern "C" {
+            fn time(t: *mut i64) -> i64;
+            fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+        }
+        let now = unsafe { time(std::ptr::null_mut()) };
+        let mut tm: Tm = unsafe { std::mem::zeroed() };
+        if unsafe { localtime_r(&now, &mut tm) }.is_null() {
+            return String::from("????-??-?? ??:??:??");
+        }
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec)
+    }
+}
+
+/// Numbers of one finished request, printed as a line on the server console.
+struct RequestLog {
+    /// local time the request finished (`timestamp`)
+    at: String,
+    id: usize,
+    stream: Option<usize>,
+    prompt: usize,
+    cached: usize,
+    /// until the first output token: prefill (and image encoding)
+    prompt_secs: f64,
+    output: usize,
+    /// from the first output token to the last
+    decode_secs: f64,
+    finish: &'static str,
+    spec: Option<SpecStats>,
+}
+
+impl std::fmt::Display for RequestLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let head = match self.stream {
+            Some(s) => format!("[{}] request {} (stream {s}): ", self.at, self.id),
+            None => format!("[{}] request {}: ", self.at, self.id),
+        };
+        let new = self.prompt.saturating_sub(self.cached);
+        write!(f, "{head}prompt {} tokens", self.prompt)?;
+        if self.cached > 0 {
+            write!(f, " ({} cached)", self.cached)?;
+        }
+        write!(f, ", {new} processed in {:.2} s", self.prompt_secs)?;
+        if self.prompt_secs > 0.0 && new > 0 {
+            write!(f, " ({:.0} tok/s)", new as f64 / self.prompt_secs)?;
+        }
+        write!(f, " | output {} tokens in {:.2} s", self.output, self.decode_secs)?;
+        // the first token comes with the prompt; the rate counts the ones after it
+        if self.decode_secs > 0.0 && self.output > 1 {
+            write!(f, " ({:.1} tok/s)", (self.output - 1) as f64 / self.decode_secs)?;
+        }
+        write!(f, " | {}", self.finish)?;
+        if let Some(s) = self.spec.filter(|s| s.drafted > 0) {
+            write!(f, "\n{:w$}speculative: {} of {} drafted tokens accepted ({:.1}%), {:.2} tokens per step",
+                "", s.accepted, s.drafted, 100.0 * s.accepted as f64 / s.drafted as f64, s.tokens_per_pass(), w = head.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -535,10 +645,20 @@ struct Run {
     max_new: usize,
     sampling: Sampling,
     embeds: Vec<(usize, ImageEmbed)>,
+    /// console log: request number, parallel stream, timing, cache reuse, speculative counters
+    log: bool,
+    id: usize,
+    stream: Option<usize>,
+    t0: Instant,
+    t_first: Option<Instant>,
+    cached: usize,
+    spec: Option<SpecStats>,
 }
 
 impl Run {
-    fn new(eng: &Engine, tok: &Tokenizer, embed_cache: &mut EmbedCache, job: Job, constraint: Option<structured::Constrained>) -> Result<Self> {
+    fn new(eng: &Engine, tok: &Tokenizer, embed_cache: &mut EmbedCache, job: Job, constraint: Option<structured::Constrained>, log: bool) -> Result<Self> {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let t0 = Instant::now();
         let mut embeds = Vec::with_capacity(job.images.len());
         for (pos, img) in &job.images {
             embeds.push((*pos, embed_cache.get_or_encode(eng, img)?));
@@ -570,6 +690,13 @@ impl Run {
             max_new: job.max_new,
             sampling: job.sampling,
             embeds,
+            log,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stream: None,
+            t0,
+            t_first: None,
+            cached: 0,
+            spec: None,
         })
     }
 
@@ -619,6 +746,7 @@ impl Run {
 
     /// A sampled token; false to stop the current segment (finished, constraint error, or reasoning budget reached).
     fn on_token(&mut self, tok: &Tokenizer, t: u32) -> bool {
+        self.t_first.get_or_insert_with(Instant::now);
         let was_thinking = self.parser.in_thinking();
         let events = self.parser.push(tok, t);
         // Count reasoning content, excluding the opening and closing tokens.
@@ -664,6 +792,7 @@ impl Run {
     fn report_start(&mut self, cached: usize) {
         if !self.started {
             self.started = true;
+            self.cached = cached;
             let _ = self.tx.send(Out::Started { prompt_tokens: self.prompt_tokens, cached });
         }
     }
@@ -711,13 +840,24 @@ impl Run {
             let _ = self.tx.send(Out::Ev(Event::Content(std::mem::take(&mut self.held))));
         }
         let finish = self.finish.unwrap_or(if self.length_limited || self.n >= self.max_new { "length" } else { "stop" });
+        if self.log {
+            let end = Instant::now();
+            let first = self.t_first.unwrap_or(end);
+            let line = RequestLog {
+                at: timestamp(), id: self.id, stream: self.stream, prompt: self.prompt_tokens, cached: self.cached,
+                prompt_secs: (first - self.t0).as_secs_f64(), output: self.n, decode_secs: (end - first).as_secs_f64(),
+                finish: if self.tx.is_closed() { "client went away" } else { finish }, spec: self.spec,
+            };
+            println!("{line}");
+        }
         let _ = self.tx.send(Out::Done { finish, completion_tokens: self.n });
     }
 }
 
 fn run_job(eng: &mut Engine, tok: &Tokenizer, embed_cache: &mut EmbedCache, job: Job, force_ids: Option<[u32; 3]>,
-           constraint: Option<structured::Constrained>) -> Result<()> {
-    let mut run = Run::new(eng, tok, embed_cache, job, constraint)?;
+           constraint: Option<structured::Constrained>, log: bool) -> Result<()> {
+    let mut run = Run::new(eng, tok, embed_cache, job, constraint, log)?;
+    let before = eng.spec_stats;
     while run.n < run.max_new {
         let remaining = run.remaining(eng.n_ctx);
         if remaining == 0 {
@@ -749,6 +889,8 @@ fn run_job(eng: &mut Engine, tok: &Tokenizer, embed_cache: &mut EmbedCache, job:
             break;
         }
     }
+    let after = eng.spec_stats;
+    run.spec = Some(SpecStats { passes: after.passes - before.passes, drafted: after.drafted - before.drafted, accepted: after.accepted - before.accepted });
     run.done();
     Ok(())
 }
@@ -817,7 +959,7 @@ fn job_constraint(guidance: &mut Option<Result<structured::Guidance, String>>, t
 /// GPU worker with parallel streams: up to n_streams requests decode together, one token each per batched step.
 /// A new request goes to the free stream whose prompt cache it extends (else the least recently used one) and is
 /// prefilled there before the next step.
-fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Receiver<Job>, force_ids: Option<[u32; 3]>) {
+fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Receiver<Job>, force_ids: Option<[u32; 3]>, log: bool) {
     let n = eng.n_streams();
     let mut embeds = EmbedCache::default();
     let mut guidance: Option<Result<structured::Guidance, String>> = None;
@@ -843,16 +985,15 @@ fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Rec
             let stream = free.max_by_key(|&s| (eng.par_reusable(s, &job.prompt), std::cmp::Reverse(last_used[s]))).expect("a free stream");
             clock += 1;
             last_used[stream] = clock;
-            let started = Run::new(eng, tok, &mut embeds, job, constraint).and_then(|run| {
+            let started = Run::new(eng, tok, &mut embeds, job, constraint, log).and_then(|mut run| {
+                run.stream = Some(stream);
                 let mut p = ParRun { stream, run, remaining: 0, out: Vec::new() };
                 Ok(if p.begin(eng)? { Some(p) } else { p.run.done(); None })
             });
             match started {
                 Ok(Some(p)) => active.push(p),
                 Ok(None) => {}
-                Err(e) => {
-                    let _ = tx.send(Out::Error(format!("{e:#}")));
-                }
+                Err(e) => fail(&tx, &e, log),
             }
         }
         if active.is_empty() {
@@ -874,7 +1015,7 @@ fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Rec
         for i in failed.into_iter().rev() {
             let mut p = active.remove(i);
             let e = p.run.constraint_error.take().expect("constraint error");
-            let _ = p.run.tx.send(Out::Error(format!("{e:#}")));
+            fail(&p.run.tx, &e, log);
         }
         if active.is_empty() {
             continue;
@@ -884,7 +1025,7 @@ fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Rec
             Ok(t) => t,
             Err(e) => {
                 for p in active.drain(..) {
-                    let _ = p.run.tx.send(Out::Error(format!("{e:#}")));
+                    fail(&p.run.tx, &e, log);
                 }
                 continue;
             }
@@ -894,9 +1035,7 @@ fn worker_parallel(eng: &mut Engine, tok: &Tokenizer, jobs: std::sync::mpsc::Rec
             match p.advance(eng, tok, t, force_ids) {
                 Ok(true) => keep.push(p),
                 Ok(false) => p.run.done(),
-                Err(e) => {
-                    let _ = p.run.tx.send(Out::Error(format!("{e:#}")));
-                }
+                Err(e) => fail(&p.run.tx, &e, log),
             }
         }
         active = keep;
@@ -1844,6 +1983,27 @@ mod tests {
         drop(rx);
         assert!(tx.try_send(ImageBytes::reserve(&used, 10, 20).unwrap()).is_err());
         assert_eq!(used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn request_log_line_reports_speed_cache_and_drafts() {
+        let mut l = RequestLog { at: "2026-11-30 15:42:07".into(), id: 3, stream: None, prompt: 1830, cached: 1712, prompt_secs: 0.05, output: 513,
+            decode_secs: 4.0, finish: "stop", spec: Some(SpecStats { passes: 0, drafted: 0, accepted: 0 }) };
+        assert_eq!(l.to_string(), "[2026-11-30 15:42:07] request 3: prompt 1830 tokens (1712 cached), 118 processed in 0.05 s (2360 tok/s) | output 513 tokens in 4.00 s (128.0 tok/s) | stop");
+        l.stream = Some(1);
+        l.cached = 0;
+        l.spec = Some(SpecStats { passes: 180, drafted: 540, accepted: 333 });
+        assert_eq!(l.to_string(), "[2026-11-30 15:42:07] request 3 (stream 1): prompt 1830 tokens, 1830 processed in 0.05 s (36600 tok/s) | output 513 tokens in 4.00 s (128.0 tok/s) | stop\n                                            speculative: 333 of 540 drafted tokens accepted (61.7%), 2.85 tokens per step");
+        l.output = 1;
+        l.spec = None;
+        assert!(l.to_string().ends_with("| output 1 tokens in 4.00 s | stop"));
+    }
+
+    #[test]
+    fn timestamp_is_local_date_and_time() {
+        let t = timestamp();
+        assert_eq!(t.len(), 19, "{t}");
+        assert!(t.starts_with("20") && &t[4..5] == "-" && &t[10..11] == " " && &t[13..14] == ":", "{t}");
     }
 
     #[test]
