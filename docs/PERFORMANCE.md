@@ -91,7 +91,9 @@ Decode at depth, UD-Q4_K_XL (prompt speed is for the segment that ends at that d
 
 With `--draft`, a drafter guesses a few tokens and the main model checks them all in one batched pass, which costs
 less than two decode steps. The output is unchanged at any temperature: every position is sampled by the main model
-exactly as a normal step would be, and a guess is kept only if it equals that sample.
+exactly as a normal step would be, and a guess is kept only if it equals that sample. The batched pass adds up
+numbers in a different order than a single step, so where two tokens are almost exactly tied the choice can flip:
+even at temperature 0, text with `--draft` can take a different (equally likely) turn than text without it.
 
 | drafter | download | VRAM | `--draft` takes |
 |---|---|---|---|
