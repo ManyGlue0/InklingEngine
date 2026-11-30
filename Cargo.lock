@@ -537,6 +537,7 @@ name = "inkling-cli"
 version = "0.5.1"
 dependencies = [
  "anyhow",
+ "half",
  "inkling-core",
  "inkling-cuda",
  "inkling-engine",

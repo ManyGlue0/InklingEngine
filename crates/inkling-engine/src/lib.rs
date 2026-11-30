@@ -8,6 +8,7 @@ mod codec_tables;
 pub mod codecs;
 pub mod cpu_moe;
 mod dflash2;
+pub mod lora;
 mod dspark;
 pub mod offload;
 mod parallel;
@@ -403,8 +404,14 @@ impl Engine {
             })
             .sum::<usize>()
             + (n_streams - 1) * 2 * cfg.n_slots() * 3 * (2 * kvw + 2 * d) * F32;
+        // --lora: an adapter merged into the attention matrices while loading
+        let lora = match std::env::var("INKLING_LORA") {
+            Ok(path) if !path.is_empty() => Some(lora::Lora::open(&path, &g)?),
+            _ => None,
+        };
         let weight_bytes: usize =
-            g.tensors.iter().filter(|t| !(weights::embed_on_host() && t.name == "token_embd.weight")).map(|t| t.n_bytes).sum();
+            g.tensors.iter().filter(|t| !(weights::embed_on_host() && t.name == "token_embd.weight")).map(|t| t.n_bytes).sum::<usize>()
+                + lora.as_ref().map_or(0, |l| l.bytes());
         let base_need = weight_bytes + kv_bytes + VRAM_FIXED;
         let free_at_start = gpu.free_vram()?;
         // INKLING_VRAM_LIMIT simulates a smaller card; the planner moves MoE layers to the CPU until the rest fits
@@ -430,7 +437,10 @@ impl Engine {
         // the exchange buffer has no pageable fallback: pin it before the experts, which may exhaust what the driver
         // grants (they fall back to pageable memory)
         let io = if plan.n_cpu() > 0 { Some(gpu.alloc_host_mapped(std::mem::size_of::<cpu_moe::MoeIo>()).context("CPU offload exchange buffer")?) } else { None };
-        let mut w = Weights::load(&gpu, &g, &cfg, &plan.on_cpu)?;
+        let mut w = Weights::load(&gpu, &g, &cfg, &plan.on_cpu, lora.as_ref())?;
+        if let Some(l) = &lora {
+            eprintln!("LoRA {}: rank {}, applied to {} attention matrices", l.name, l.rank, l.n_mats);
+        }
         let cpu = if let Some(io) = io {
             let threads = std::env::var("INKLING_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(cpu_moe::default_threads);
             let moe = Box::new(cpu_moe::CpuMoe::new(std::mem::take(&mut w.cpu), d, cfg.n_ff_exp, cfg.situ_beta, cfg.situ_linear_beta, threads));
@@ -824,6 +834,43 @@ impl Engine {
         }
     }
 
+    /// --lora: y += alpha / r * B (A x) for the adapted projections among `segs` (lora::Q/K/V/O, the projection's
+    /// q8_1 input, y, ldy) of physical layer `phys`, for `t` tokens; after the projection itself wrote y.
+    pub(crate) fn lora(&self, phys: usize, segs: &[(usize, (u64, u64), u64, usize)], k: usize, t: usize) -> Result<()> {
+        let Some(ll) = self.w.lora.get(phys) else { return Ok(()) };
+        ensure!(t <= prefill::PREFILL_CHUNK, "lora: {t} tokens is more than the scratch holds");
+        let mut a = inkling_cuda::LoraArgs { u: self.w.lora_u, k: k as i32, r: self.w.lora_rank as i32, scale: self.w.lora_scale, ..Default::default() };
+        let r = self.w.lora_rank;
+        let mut max_n = 0;
+        let mut gemm = Vec::new();
+        for &(target, (xq, xd), y, ldy) in segs {
+            let m = ll.m[target];
+            if m.a != 0 {
+                // u[t][seg] for the GEMM path: y = u + seg * r, ldy = 4 r
+                gemm.push((m.aq, (xq, xd), self.w.lora_u + (a.nseg as usize * r * F32) as u64, r, 4 * r));
+                a.s[a.nseg as usize] = inkling_cuda::LoraSeg { a: m.a, b: m.b, xq, xd, y, n: m.n as i32, ldy: ldy as i32 };
+                a.nseg += 1;
+                max_n = max_n.max(m.n);
+            }
+        }
+        if a.nseg == 0 {
+            return Ok(());
+        }
+        // u = A x, then y += scale * B u. A few tokens (decode, verify): a block per row of A, then a thread per output
+        // row and token; latency is what counts, about 0.5 ms per decoded token in all. More tokens: the int8 GEMM
+        // with A as Q8_0, then B u with each thread's B row in registers for tiles of 16 tokens.
+        if t <= 8 {
+            self.gpu.launch3("ink_lora_a", (a.nseg as u32, r as u32, t as u32), 128, &[Arg::Lora(a)])?;
+        } else {
+            self.pre_gemm(&gemm, k, t)?;
+        }
+        if t <= 8 {
+            return self.gpu.launch3("ink_lora_b1", (max_n.div_ceil(256) as u32, a.nseg as u32, t as u32), 256, &[Arg::Lora(a)]);
+        }
+        let kb = if r <= 32 { "ink_lora_b32" } else { "ink_lora_b64" };
+        self.gpu.launch3(kb, (max_n.div_ceil(256) as u32, a.nseg as u32, t.div_ceil(16) as u32), 256, &[Arg::Lora(a), Arg::I32(t as i32)])
+    }
+
     /// Matvecs on q8_1 activations: segments (weights, (xq, xd), y, rows), all with K inputs. All-Q8_0 calls use the
     /// tuned kernel, others the generic one.
     fn mv(&self, segs: &[(weights::Q8M, (u64, u64), u64, usize)], k: usize) -> Result<()> {
@@ -993,6 +1040,7 @@ impl Engine {
             segs.push((lw.wk, nqv(ik), a.kraw.ptr, kvw));
             segs.push((lw.wv, nqv(iv), a.vraw.ptr, kvw));
             self.mv(&segs, d)?;
+            self.lora(p.phys, &[(lora::Q, nqv(iq), a.qrg.ptr, 0), (lora::K, nqv(ik), a.kraw.ptr, 0), (lora::V, nqv(iv), a.vraw.ptr, 0)], d, 1)?;
             let (dk, dv) = if lw.is_swa {
                 self.mv_bf16(&[(lw.wsink, n[iq], sink_ptr, cfg.n_head)], d, lw.small_f32)?;
                 (0, 0)
@@ -1020,6 +1068,7 @@ impl Engine {
                 Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0),
             ])?;
             self.mv(&[(lw.wo, (oq, od), a.proj.ptr, d)], qd)?;
+            self.lora(p.phys, &[(lora::O, (oq, od), a.proj.ptr, 0)], qd, 1)?;
 
             // post conv fused with the residual: block boundary starts a new stream (x = attn), else x += attn
             if let Some(dst) = inp_copy {

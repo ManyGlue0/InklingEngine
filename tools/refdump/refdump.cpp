@@ -118,6 +118,7 @@ int main(int argc, char ** argv) {
     std::string kv = "f16";
     bool special = false;
     int every = 0;
+    std::string lora, toks_file;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -135,9 +136,14 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv = next();
         else if (a == "--special") special = true;
         else if (a == "--every") every = std::stoi(next());
+        else if (a == "--lora") lora = next();
+        else if (a == "--tokens") toks_file = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
-    if (model.empty()) { fprintf(stderr, "usage: refdump -m model.gguf -o outdir [-p text|-f file] [-r regex]\n"); return 1; }
+    if (model.empty()) {
+        fprintf(stderr, "usage: refdump -m model.gguf -o outdir [-p text|-f file|--tokens ids.txt] [-r regex] [--lora adapter.gguf]\n");
+        return 1;
+    }
     fs::create_directories(outdir);
 
     llama_backend_init();
@@ -147,10 +153,20 @@ int main(int argc, char ** argv) {
     if (!mdl) { fprintf(stderr, "failed to load model\n"); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(mdl);
 
-    std::vector<llama_token> toks(prompt.size() + 16);
-    int nt = llama_tokenize(vocab, prompt.data(), (int) prompt.size(), toks.data(), (int) toks.size(), true, special);
-    if (nt <= 0) { fprintf(stderr, "tokenize failed or empty prompt\n"); return 1; }
-    toks.resize(nt);
+    std::vector<llama_token> toks;
+    int nt = 0;
+    if (!toks_file.empty()) {
+        // token ids as whitespace-separated integers (the exact sequence of an earlier dump)
+        std::ifstream f(toks_file);
+        for (long long id; f >> id;) toks.push_back((llama_token) id);
+        nt = (int) toks.size();
+        if (nt <= 0) { fprintf(stderr, "no token ids in %s\n", toks_file.c_str()); return 1; }
+    } else {
+        toks.resize(prompt.size() + 16);
+        nt = llama_tokenize(vocab, prompt.data(), (int) prompt.size(), toks.data(), (int) toks.size(), true, special);
+        if (nt <= 0) { fprintf(stderr, "tokenize failed or empty prompt\n"); return 1; }
+        toks.resize(nt);
+    }
     fprintf(stderr, "refdump: %d tokens\n", nt);
 
     dump_state st;
@@ -169,6 +185,13 @@ int main(int argc, char ** argv) {
     cp.cb_eval_user_data = &st;
     llama_context * ctx = llama_init_from_model(mdl, cp);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+    if (!lora.empty()) {
+        llama_adapter_lora * ad = llama_adapter_lora_init(mdl, lora.c_str());
+        if (!ad) { fprintf(stderr, "failed to load LoRA %s\n", lora.c_str()); return 1; }
+        float scale = 1.0f;
+        if (llama_set_adapters_lora(ctx, &ad, 1, &scale) != 0) { fprintf(stderr, "failed to apply LoRA\n"); return 1; }
+        fprintf(stderr, "refdump: LoRA %s applied\n", lora.c_str());
+    }
 
     if (every > 0) {
         const int n_vocab = llama_vocab_n_tokens(vocab);

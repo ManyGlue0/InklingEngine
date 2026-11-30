@@ -127,6 +127,32 @@ Each extra stream needs about 0.4–0.5 GB of VRAM for its sliding-window rings,
 stream's output is the same as it would be alone (bit for bit up to 6 streams; beyond that the projections switch to
 the tensor-core GEMM, which rounds differently). `--parallel` needs the whole model on the GPU.
 
+## LoRA adapters
+
+`--lora FILE` loads a LoRA adapter in llama.cpp's GGUF format on top of any supported model file, for example Hugging
+Face's [pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF)
+(`Inkling-2-Mini-pi-adapted-lora-F16.gguf`, 27 MB), trained to make the model a more efficient
+[pi](https://github.com/earendil-works/pi) coding agent. Adapters that change the attention projections (q, k, v,
+output) are supported, which covers the ones published for Inkling 2 Mini.
+
+The adapter is applied at runtime, as llama.cpp does: each adapted projection adds alpha / r · B (A x) to its output.
+Merging it into the weights does not work on quantized files: its changes are about 5% of one Q8_0 rounding step, so
+re-quantizing the merged matrix gives back the base weights. The cost, on UD-Q4_K_XL: decode about 10% slower (115
+instead of 128 tok/s at short context), prompt processing about 3% slower, and about 36 MB of VRAM.
+
+Against the reference llama.cpp with and without the same adapter (the 873-token prompt, mean KL decode / prefill;
+each engine is closest to the other when both run the adapter or both do not):
+
+| | llama.cpp | llama.cpp + pi adapter |
+|---|---|---|
+| UD-Q4_K_XL | 0.0038 / 0.0037 | 0.0061 / 0.0059 |
+| UD-Q4_K_XL + pi adapter | 0.0046 / 0.0053 | **0.0035 / 0.0034** |
+| UD-IQ1_S | 0.0044 / 0.0038 | 0.0074 / 0.0074 |
+| UD-IQ1_S + pi adapter | 0.0091 / 0.0060 | **0.0058 / 0.0047** |
+
+The pi adapter was trained at reasoning effort `high` (the server's default) and evaluated at temperature 1.0. Point
+pi at `inkling serve` with `"api": "openai-completions"` in its `models.json`, as the adapter's card shows.
+
 ## Smaller GPUs: CPU offload
 
 When the model and context do not fit in free VRAM, the experts of some MoE layers stay in system RAM and run on

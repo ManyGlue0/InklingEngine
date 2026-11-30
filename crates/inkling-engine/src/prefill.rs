@@ -8,7 +8,7 @@
 use anyhow::{Result, ensure};
 use inkling_cuda::{Arg, DevBuf, ExpW, GemmArgs, GemmSeg, Gpu, MixArgs, MixArgsQ, MvB4, MvSegB, NormQ4};
 
-use crate::{Engine, F32, weights};
+use crate::{Engine, F32, lora, weights};
 
 /// Tokens per prefill chunk (also sizes the sliding-window ring: window + chunk - 1 positions must fit).
 pub const PREFILL_CHUNK: usize = 2048;
@@ -533,6 +533,7 @@ impl Engine {
             segs.push((lw.wk, nqv(ik), kraw, kvw, kvw));
             segs.push((lw.wv, nqv(iv), vraw, kvw, kvw));
             self.pre_gemm(&segs, d, t)?;
+            self.lora(ps.phys, &[(lora::Q, nqv(iq), p.qrg.ptr, qs), (lora::K, nqv(ik), kraw, kvw), (lora::V, nqv(iv), vraw, kvw)], d, t)?;
             let nkc = cfg.n_head_kv * cfg.n_conv;
             let mut mb = MvB4 { k: d as i32, ..Default::default() };
             mb.s[0] = MvSegB { w: lw.wsink, x: n[iq], y: p.sink.ptr, n: cfg.n_head as i32, f32w: lw.small_f32 };
@@ -590,6 +591,7 @@ impl Engine {
                 ])?;
             }
             self.pre_gemm(&[(lw.wo, (oq, od), proj, d, d)], qd, t)?;
+            self.lora(ps.phys, &[(lora::O, (oq, od), proj, d)], qd, t)?;
             if let Some(dst) = inp_copy {
                 blocks.push(dst);
             }

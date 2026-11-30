@@ -13,6 +13,7 @@ OpenAI client or chat UI at it.
 | `--offload auto\|off\|all\|N` | `auto` (MoE layers run on the CPU only when VRAM is short) |
 | `--mmproj FILE` | none (enables image input) |
 | `--draft PATH`, `--draft-n N` | none, `3` (speculative decoding; also on `generate` and `bench`) |
+| `--lora FILE` | none (a LoRA adapter GGUF in llama.cpp's format, such as the [pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF); decode ~10% slower; also on `generate` and `bench`. [Details](PERFORMANCE.md#lora-adapters)) |
 | `--parallel N` | `1` (requests decoded at once, up to 8; each gets `--ctx` / N positions, so `--parallel 4 --ctx 4M` gives four 1M streams) |
 | `--api-key KEY` (or `INKLING_API_KEY`) | none on localhost; required when `--host` is reachable from other machines |
 | `--insecure-no-auth` | off (serve a reachable `--host` without a key) |

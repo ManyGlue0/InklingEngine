@@ -7,6 +7,7 @@ use inkling_core::{Config, GgmlType, Gguf};
 use inkling_cuda::{DevBuf, Gpu, HostMapped};
 
 use crate::cpu_moe::{CpuExp, CpuLayer};
+use crate::lora::{Lora, LoraLayer, LoraMat};
 use crate::repack::{self, Soa};
 
 /// Expert weight format. Q8_0 and NVFP4 are repacked for the tuned kernels; other formats stay in their GGUF
@@ -218,6 +219,12 @@ pub struct Weights {
     pub layers: Vec<LayerW>,
     /// CPU-offloaded MoE layers (expert planes in `host_bufs`), by physical layer
     pub cpu: Vec<Option<CpuLayer>>,
+    /// --lora: the adapter's matrices by physical layer (empty without an adapter)
+    pub lora: Vec<LoraLayer>,
+    /// adapter rank, alpha / rank, and the kernels' scratch for A x ([PREFILL_CHUNK][4][rank] f32)
+    pub lora_rank: usize,
+    pub lora_scale: f32,
+    pub lora_u: u64,
     pub bytes: usize,
 }
 
@@ -389,7 +396,7 @@ impl Loader<'_> {
 
 impl Weights {
     /// Upload the model; layers with `on_cpu[i]` keep their experts in pinned system RAM instead.
-    pub fn load(gpu: &Gpu, g: &Gguf, cfg: &Config, on_cpu: &[bool]) -> Result<Self> {
+    pub fn load(gpu: &Gpu, g: &Gguf, cfg: &Config, on_cpu: &[bool], lora: Option<&Lora>) -> Result<Self> {
         let mut l = Loader { gpu, g, bufs: HashMap::new(), bytes: 0 };
         let mut host_bufs = Vec::new();
         let mut cpu = Vec::with_capacity(cfg.n_phys);
@@ -511,7 +518,41 @@ impl Weights {
         for t in &g.tensors {
             g.release(t);
         }
-        Ok(Self { host_bufs, token_embd, token_embd_fmt, token_embd_norm, output, output_norm, output_res_query, layers, cpu, bytes: l.bytes, bufs: l.bufs })
+        let (mut lora_layers, mut lora_rank, mut lora_scale, mut lora_u) = (Vec::new(), 0, 0.0, 0);
+        if let Some(lo) = lora {
+            for i in 0..cfg.n_phys {
+                let mut ll = LoraLayer::default();
+                for (t, m) in ll.m.iter_mut().enumerate() {
+                    if let Some((a, aq, b, n)) = lo.mats(i, t)? {
+                        let key = format!("lora.{i}.{t}");
+                        let soa = repack::q8_soa(&aq, lo.rank, a.len() / lo.rank)?;
+                        let aq = Q8M { qs: l.put(format!("{key}.aq"), &soa.qs)?, d: l.put(format!("{key}.ad"), &soa.sc)?, fmt: 0 };
+                        let (a, b) = (l.put(format!("{key}.a"), inkling_cuda::as_bytes(&a))?, l.put(format!("{key}.b"), inkling_cuda::as_bytes(&b))?);
+                        *m = LoraMat { a, aq, b, n };
+                    }
+                }
+                lora_layers.push(ll);
+            }
+            (lora_rank, lora_scale) = (lo.rank, lo.scale);
+            lora_u = l.put("lora.u".to_owned(), &vec![0u8; crate::prefill::PREFILL_CHUNK * 4 * lo.rank * 4])?;
+        }
+        Ok(Self {
+            host_bufs,
+            token_embd,
+            token_embd_fmt,
+            token_embd_norm,
+            output,
+            output_norm,
+            output_res_query,
+            layers,
+            cpu,
+            lora: lora_layers,
+            lora_rank,
+            lora_scale,
+            lora_u,
+            bytes: l.bytes,
+            bufs: l.bufs,
+        })
     }
 }
 

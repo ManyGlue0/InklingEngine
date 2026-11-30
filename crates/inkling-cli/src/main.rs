@@ -7,7 +7,8 @@ use inkling_cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
 /// Engine-wide flags accepted by every command; they are forwarded as the INKLING_* variables the engine reads.
 const ENGINE_FLAGS: &[(&str, &str)] =
     &[("--kv", "INKLING_KV"), ("--kv-k", "INKLING_KV_K"), ("--kv-v", "INKLING_KV_V"), ("--offload", "INKLING_OFFLOAD"),
-      ("--draft", "INKLING_DRAFT"), ("--draft-n", "INKLING_DRAFT_N"), ("--parallel", "INKLING_PARALLEL")];
+      ("--draft", "INKLING_DRAFT"), ("--draft-n", "INKLING_DRAFT_N"), ("--parallel", "INKLING_PARALLEL"),
+      ("--lora", "INKLING_LORA")];
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = Vec::new();
@@ -21,6 +22,8 @@ fn main() -> Result<()> {
             let Some(v) = inline.or_else(|| it.next()) else { bail!("{name} needs a value") };
             if var == "INKLING_DRAFT" {
                 ensure!(std::path::Path::new(&v).exists(), "--draft: no such file or folder `{v}`");
+            } else if var == "INKLING_LORA" {
+                ensure!(std::path::Path::new(&v).is_file(), "--lora: no such file `{v}`");
             } else if var == "INKLING_PARALLEL" {
                 ensure!(matches!(v.parse::<usize>(), Ok(1..=8)), "--parallel: expected 1 to 8 streams, got `{v}`");
             } else if var == "INKLING_DRAFT_N" {
@@ -105,7 +108,8 @@ fn main() -> Result<()> {
              \x20 as q8:q4 sets keys and values separately) and --offload auto|off|all|N (MoE layers kept in\n\
              \x20 system RAM and run on the CPU when the GPU is too small; default auto), and --draft PATH\n\
              \x20 (speculative decoding: a DFlash2 folder or a DSpark .gguf) with --draft-n N (tokens drafted per\n\
-             \x20 step, 1 to 7, default 3)\n\
+             \x20 step, 1 to 7, default 3), and --lora FILE (a LoRA adapter GGUF in llama.cpp's format, applied to the\n\
+             \x20 attention projections at runtime)\n\
              \x20 inkling inspect <model.gguf> | tokenize <model.gguf> <file> [--special] | vraminfo | smoke | --version\n\n\
              developer checks: validate, kvstudy, cachetest, rendertest, gemmtest, visiontest (see README)",
             env!("CARGO_PKG_VERSION")
@@ -1084,6 +1088,68 @@ fn inspect(path: &str) -> Result<()> {
 }
 
 /// Device info, a correctness check on a trivial kernel, and the achievable DRAM read bandwidth (decode roofline).
+/// ink_lora_a / ink_lora_b against a CPU reference: y += scale * B (A x) for two segments and three tokens.
+fn lora_check(gpu: &Gpu) -> Result<()> {
+    use inkling_cuda::{Arg, LoraArgs, LoraSeg};
+    let (k, r, t, scale) = (2304usize, 32usize, 3usize, 2.0f32);
+    let ns = [1000usize, 300];
+    let mut seed = 0x2545F4914F6CDD1Du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+    };
+    let f16 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|&x| half::f16::from_f32(x).to_le_bytes()).collect() };
+    let mut a = LoraArgs { k: k as i32, r: r as i32, scale, nseg: 2, ..Default::default() };
+    let u = gpu.alloc(t * 4 * r * 4)?;
+    a.u = u.ptr;
+    let mut keep = Vec::new();
+    let mut want = Vec::new();
+    for (si, &n) in ns.iter().enumerate() {
+        let am: Vec<f32> = (0..r * k).map(|_| rnd() * 0.05).collect();
+        let bm: Vec<f32> = (0..n * r).map(|_| rnd() * 0.01).collect();
+        let xq: Vec<i8> = (0..t * k).map(|_| (rnd() * 127.0) as i8).collect();
+        let xd: Vec<f32> = (0..t * k / 32).map(|_| 0.01 + rnd().abs() * 0.02).collect();
+        let y0: Vec<f32> = (0..t * n).map(|_| rnd()).collect();
+        // B is uploaded transposed ([r][n]), as the engine stores it
+        let bt: Vec<f32> = (0..r * n).map(|i| bm[(i % n) * r + i / n]).collect();
+        let (da, db) = (gpu.upload(&f16(&am))?, gpu.upload(&f16(&bt))?);
+        let dxq = gpu.upload(&xq.iter().map(|&v| v as u8).collect::<Vec<u8>>())?;
+        let (dxd, dy) = (gpu.upload_f32(&xd)?, gpu.upload_f32(&y0)?);
+        a.s[si] = LoraSeg { a: da.ptr, b: db.ptr, xq: dxq.ptr, xd: dxd.ptr, y: dy.ptr, n: n as i32, ldy: n as i32 };
+        // CPU reference with the same F16-rounded A and B
+        let h = |v: f32| half::f16::from_f32(v).to_f32();
+        let mut y = y0.clone();
+        for tt in 0..t {
+            let uj: Vec<f32> = (0..r).map(|j| (0..k).map(|i| h(am[j * k + i]) * xq[tt * k + i] as f32 * xd[tt * k / 32 + i / 32]).sum()).collect();
+            for row in 0..n {
+                y[tt * n + row] += scale * (0..r).map(|j| h(bm[row * r + j]) * uj[j]).sum::<f32>();
+            }
+        }
+        want.push((dy.ptr, y, y0));
+        keep.extend([da, db, dxq, dxd, dy]);
+    }
+    gpu.launch3("ink_lora_a", (2, r as u32, t as u32), 128, &[Arg::Lora(a)])?;
+    // both B kernels (long chains, then short ones) on top of each other: each adds the delta once
+    gpu.launch3("ink_lora_b32", (ns[0].div_ceil(256) as u32, 2, t.div_ceil(16) as u32), 256, &[Arg::Lora(a), Arg::I32(t as i32)])?;
+    gpu.launch3("ink_lora_b1", (ns[0].div_ceil(256) as u32, 2, t as u32), 256, &[Arg::Lora(a)])?;
+    gpu.sync()?;
+    for (ptr, y, y0) in &mut want {
+        for i in 0..y.len() {
+            y[i] += y[i] - y0[i];
+        }
+        let got = gpu.read_f32(*ptr, y.len())?;
+        let (mut err, mut mag) = (0f32, 0f32);
+        for i in 0..y.len() {
+            err = err.max((got[i] - y[i]).abs());
+            mag = mag.max((y[i] - y0[i]).abs());
+        }
+        ensure!(err <= 1e-3 * mag, "lora kernels: max error {err} for deltas up to {mag}");
+    }
+    Ok(())
+}
+
 fn smoke() -> Result<()> {
     let gpu = Gpu::new(0)?;
     let i = &gpu.info;
@@ -1112,6 +1178,8 @@ fn smoke() -> Result<()> {
     let bad = (0..n).filter(|&k| (out[k] - (a * x[k] + y[k])).abs() > 1e-3).count();
     ensure!(bad == 0, "axpy mismatch in {bad} elements");
     println!("axpy: OK");
+    lora_check(&gpu)?;
+    println!("lora kernels: OK");
 
     // read bandwidth: 2 GiB buffer, best of several passes
     let bytes = 2usize << 30;

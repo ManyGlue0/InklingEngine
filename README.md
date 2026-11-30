@@ -74,6 +74,9 @@ command; the server's flags and API are in [docs/SERVER.md](docs/SERVER.md).
   [Details](docs/PERFORMANCE.md#speculative-decoding).
 - **Parallel requests:** `--parallel N` decodes up to 8 requests in one batched pass; each stream's output is the
   same as alone. `--parallel 4 --ctx 4M` gives four 1M-token streams on a big enough card.
+- **LoRA adapters:** `--lora` loads adapters in llama.cpp's GGUF format on top of any model file, such as Hugging
+  Face's [pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF), trained to make the model a
+  more efficient [pi](https://github.com/earendil-works/pi) coding agent. [Details](docs/PERFORMANCE.md#lora-adapters).
 - **Smaller GPUs:** when the model does not fit, the experts of some layers stay in system RAM and run on the CPU.
   8 GB of VRAM is the practical minimum. [Offload numbers](docs/PERFORMANCE.md#smaller-gpus-cpu-offload).
 - **Every file format, natively:** NVFP4, MXFP4, Q8_0, Q5_0/Q5_1, the K-quants, all IQ formats and Unsloth's Q2_0,

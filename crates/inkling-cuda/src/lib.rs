@@ -61,6 +61,33 @@ pub struct MvSegB {
     /// weights are F32 instead of BF16
     pub f32w: i32,
 }
+/// One adapted projection for ink_lora_a / ink_lora_b (kernels/lora.cu).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct LoraSeg {
+    /// F16 [r][K]
+    pub a: u64,
+    /// F16 B transposed: [r][n]
+    pub b: u64,
+    /// q8_1 input: int8 [T][K], f32 [T][K/32]
+    pub xq: u64,
+    pub xd: u64,
+    /// y[t * ldy + row] += scale * B (A x)
+    pub y: u64,
+    pub n: i32,
+    pub ldy: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct LoraArgs {
+    pub s: [LoraSeg; 4],
+    /// scratch [T][4][r] f32
+    pub u: u64,
+    pub nseg: i32,
+    pub k: i32,
+    pub r: i32,
+    pub scale: f32,
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct MvB4 {
@@ -237,6 +264,7 @@ unsafe impl DeviceRepr for MixArgsQ {}
 unsafe impl DeviceRepr for NormQ4 {}
 unsafe impl DeviceRepr for Mv4 {}
 unsafe impl DeviceRepr for MvB4 {}
+unsafe impl DeviceRepr for LoraArgs {}
 unsafe impl DeviceRepr for ExpW {}
 unsafe impl DeviceRepr for Ctrl4 {}
 unsafe impl DeviceRepr for ConvCommit {}
@@ -263,6 +291,7 @@ pub enum Arg {
     GemmG(GemmGen),
     Conv(ConvCommit),
     MvQB(MvQB4),
+    Lora(LoraArgs),
 }
 
 impl From<&DevBuf> for Arg {
@@ -517,6 +546,7 @@ impl Gpu {
                 Arg::Gemm(v) => l.arg(v),
                 Arg::MvG(v) => l.arg(v),
                 Arg::GemmG(v) => l.arg(v),
+                Arg::Lora(v) => l.arg(v),
             };
         }
         let cfg = LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: 0 };
