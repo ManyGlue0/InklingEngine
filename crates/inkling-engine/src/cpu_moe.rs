@@ -37,6 +37,7 @@ impl CpuExp {
             ExpertFmt::Nvfp4 => (self.k / 2, self.k / 16),
             ExpertFmt::Q8_0 => (self.k, self.k / 16),
             ExpertFmt::Native(id) => (crate::codecs::row_bytes(id, self.k), 0),
+            ExpertFmt::Split(_) => unreachable!("CPU experts keep the native layout"),
         }
     }
     /// (qs, sc) of row r of expert e
@@ -92,6 +93,7 @@ fn prep_acts(x: &[i8], xs: &[f32], g: usize, fmt: ExpertFmt, k: usize, out: &mut
     out.s16.clear();
     out.sum16.clear();
     match fmt {
+        ExpertFmt::Split(_) => unreachable!("CPU experts keep the native layout"),
         ExpertFmt::Native(_) => {
             out.q.extend_from_slice(&x[..k]);
             for i in 0..k / 16 {
@@ -162,6 +164,7 @@ fn dot_scalar(w: CpuExp, row: (*const u8, *const u8), a: &Acts) -> f32 {
     let mut acc = 0f32;
     match w.fmt {
         ExpertFmt::Native(id) => return dot_native(id, w, row.0, a),
+        ExpertFmt::Split(_) => unreachable!("CPU experts keep the native layout"),
         ExpertFmt::Nvfp4 => {
             for b in 0..w.k / 64 {
                 let qs = unsafe { std::slice::from_raw_parts(row.0.add(32 * b), 32) };
@@ -458,6 +461,7 @@ mod avx2 {
         let mut acc = _mm256_setzero_ps();
         match w.fmt {
             ExpertFmt::Native(id) => return dot_native(id, w, row.0, a),
+            ExpertFmt::Split(_) => unreachable!("CPU experts keep the native layout"),
             ExpertFmt::Nvfp4 => {
                 let lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12, 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
                 let m4 = _mm256_set1_epi8(0x0F);

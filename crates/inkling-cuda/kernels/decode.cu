@@ -79,28 +79,38 @@ struct MVB4 {
     int K;
 };
 
-INK_EXTERN void ink_mv_bf16(MVB4 a) {
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+__device__ float block_sum2(float v);
+
+// Block per row (288 threads for K = 2304: one 16-byte weight load each), K % 8 == 0. These matrices are tiny (24
+// to 40 rows); with a warp per row each lane waited on 36 dependent 4-byte loads.
+INK_EXTERN void __launch_bounds__(288) ink_mv_bf16(MVB4 a) {
+    int row = blockIdx.x;
     int seg = 0;
     while (seg < a.nseg && row >= a.s[seg].n) { row -= a.s[seg].n; ++seg; }
-    if (seg >= a.nseg) return;
+    if (seg >= a.nseg) return;  // block-uniform
     const MVSegB& s = a.s[seg];
+    const int K = a.K;
     float acc = 0.0f;
-    if (s.f32w) {
-        const float2* r = reinterpret_cast<const float2*>(reinterpret_cast<const float*>(s.w) + (size_t)row * a.K);
-        for (int i = threadIdx.x & 31; i < a.K / 2; i += 32) {
-            const float2 w = r[i];
-            acc += w.x * s.x[2 * i] + w.y * s.x[2 * i + 1];
+    for (int v = threadIdx.x; v < K / 8; v += blockDim.x) {
+        const float4 x0 = *reinterpret_cast<const float4*>(s.x + 8 * v), x1 = *reinterpret_cast<const float4*>(s.x + 8 * v + 4);
+        float w[8];
+        if (s.f32w) {
+            const float4* r = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(s.w) + (size_t)row * K + 8 * v);
+            const float4 a0 = __ldg(r), a1 = __ldg(r + 1);
+            w[0] = a0.x; w[1] = a0.y; w[2] = a0.z; w[3] = a0.w; w[4] = a1.x; w[5] = a1.y; w[6] = a1.z; w[7] = a1.w;
+        } else {
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(s.w + (size_t)row * K + 8 * v));
+            const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                w[2 * k] = __uint_as_float(uw[k] << 16);
+                w[2 * k + 1] = __uint_as_float(uw[k] & 0xffff0000u);
+            }
         }
-    } else {
-        const __nv_bfloat162* r = reinterpret_cast<const __nv_bfloat162*>(s.w + (size_t)row * a.K);
-        for (int i = threadIdx.x & 31; i < a.K / 2; i += 32) {
-            const float2 w = __bfloat1622float2(r[i]);
-            acc += w.x * s.x[2 * i] + w.y * s.x[2 * i + 1];
-        }
+        acc += w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w;
     }
-    acc = warp_sum(acc);
-    if ((threadIdx.x & 31) == 0) s.y[row] = acc;
+    acc = block_sum2(acc);
+    if (threadIdx.x == 0) s.y[row] = acc;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -885,15 +895,20 @@ __device__ __forceinline__ float kv_fakequant(float v, int bits) {
 //   2 q4 (HB 72):   lo [row][64] (as q6) | scales [row][4] f16. Values q - 8 with q in 0..15 (as ggml q4_0: the scale
 //      is the signed extreme / -8, so the largest-magnitude value maps to -8 exactly).
 //   3 q8 (HB 136):  q [row][128] int8 | scales [row][4] f16. Values in -127..127 (symmetric).
+//   4 q5 (HB 88):   lo [row][64] (as q6) | hi [row][16] | scales [row][4] f16. hi byte u holds the 5th bits of
+//      channels 8u..8u+7: channel 8u+2k in bit k, 8u+2k+1 in bit 4+k (even | odd, the MMA byte order). Values q - 16
+//      with q in 1..31 (symmetric).
 // Quant groups are 32 channels with one f16 scale. Kernels take a packed format: K in bits 0..3, V in bits 4..7.
-constexpr int KVQ6_HEAD = 104, KVQ4_HEAD = 72, KVQ8_HEAD = 136;
-__host__ __device__ constexpr int kv_head_bytes(int fmt) { return fmt == 1 ? KVQ6_HEAD : fmt == 2 ? KVQ4_HEAD : fmt == 3 ? KVQ8_HEAD : 256; }
+constexpr int KVQ6_HEAD = 104, KVQ4_HEAD = 72, KVQ8_HEAD = 136, KVQ5_HEAD = 88;
+__host__ __device__ constexpr int kv_head_bytes(int fmt) {
+    return fmt == 1 ? KVQ6_HEAD : fmt == 2 ? KVQ4_HEAD : fmt == 3 ? KVQ8_HEAD : fmt == 4 ? KVQ5_HEAD : 256;
+}
 __device__ __forceinline__ int kv_kfmt(int packed) { return packed & 15; }
 __device__ __forceinline__ int kv_vfmt(int packed) { return (packed >> 4) & 15; }
 
 struct KvPlanes {
     uint8_t* q;   // f16 rows / lo nibbles / int8 values
-    uint8_t* hi;  // q6 high bits
+    uint8_t* hi;  // q6 / q5 high bits
     __half* sc;   // scales [row][4]
 };
 __device__ __forceinline__ KvPlanes kv_planes(const void* cache, int fmt, int cap, int h) {
@@ -902,7 +917,7 @@ __device__ __forceinline__ KvPlanes kv_planes(const void* cache, int fmt, int ca
     KvPlanes p;
     p.q = base;
     p.hi = base + (size_t)cap * 64;
-    p.sc = reinterpret_cast<__half*>(base + (size_t)cap * (fmt == 1 ? 96 : qb));
+    p.sc = reinterpret_cast<__half*>(base + (size_t)cap * (fmt == 1 ? 96 : fmt == 4 ? 80 : qb));
     return p;
 }
 
@@ -920,6 +935,22 @@ __device__ __forceinline__ void kv_store(void* cache, int fmt, int cap, size_t r
         const float s = __half2float(sh);
         const int q = s == 0.0f ? 0 : (int)fminf(fmaxf(rintf(v / s), -127.0f), 127.0f);
         reinterpret_cast<int8_t*>(P.q)[row * 128 + c] = (int8_t)q;
+        if (lane == 0) P.sc[row * 4 + (c >> 5)] = sh;
+        return;
+    }
+    if (fmt == 4) {
+        const __half sh = __float2half(amax / 15.0f);
+        const float s = __half2float(sh);
+        const int q = (s == 0.0f ? 0 : (int)fminf(fmaxf(rintf(v / s), -15.0f), 15.0f)) + 16;
+        const int q1 = __shfl_down_sync(0xffffffffu, q, 1);
+        if ((c & 1) == 0) P.q[row * 64 + (c >> 1)] = (uint8_t)((q & 15) | ((q1 & 15) << 4));
+        const unsigned hb = __ballot_sync(0xffffffffu, q & 16);  // bit i = channel 32 * warp + i
+        if ((lane & 7) == 0) {
+            const unsigned m = (hb >> lane) & 0xffu;  // channels c .. c + 7
+            const unsigned e = (m & 1u) | ((m >> 1) & 2u) | ((m >> 2) & 4u) | ((m >> 3) & 8u);
+            const unsigned o = ((m >> 1) & 1u) | ((m >> 2) & 2u) | ((m >> 3) & 4u) | ((m >> 4) & 8u);
+            P.hi[row * 16 + (c >> 3)] = (uint8_t)(e | (o << 4));
+        }
         if (lane == 0) P.sc[row * 4 + (c >> 5)] = sh;
         return;
     }
@@ -968,14 +999,18 @@ __device__ __forceinline__ void kv_load16(const void* cache, int fmt, int cap, s
         }
     } else {
         const uint2 lo = *reinterpret_cast<const uint2*>(P.q + row * 64 + 8 * p);
-        const uint32_t hi = fmt == 1 ? *reinterpret_cast<const uint32_t*>(P.hi + row * 32 + 4 * p) : 0u;
+        const uint32_t hi = fmt == 1   ? *reinterpret_cast<const uint32_t*>(P.hi + row * 32 + 4 * p)
+                            : fmt == 4 ? (uint32_t)*reinterpret_cast<const uint16_t*>(P.hi + row * 16 + 2 * p)
+                                       : 0u;
         const float s = __half2float(P.sc[row * 4 + (p >> 1)]);
-        const int off = fmt == 1 ? 32 : 8;
+        const int off = fmt == 1 ? 32 : fmt == 4 ? 16 : 8;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {  // channels 2k, 2k+1
             const uint32_t lw = k < 4 ? lo.x : lo.y;
             const int e = 2 * k, o = 2 * k + 1;
-            const int he = (hi >> (8 * ((e & 7) >> 1) + 4 * (e >> 3))) & 3, ho = (hi >> (8 * ((o & 7) >> 1) + 2 + 4 * (o >> 3))) & 3;
+            // q6: 2 bits per channel; q5: 1 bit (byte k / 4, even channel bit k % 4, odd bit 4 + k % 4)
+            const int he = fmt == 4 ? (hi >> (8 * (k >> 2) + (k & 3))) & 1 : (hi >> (8 * ((e & 7) >> 1) + 4 * (e >> 3))) & 3;
+            const int ho = fmt == 4 ? (hi >> (8 * (k >> 2) + 4 + (k & 3))) & 1 : (hi >> (8 * ((o & 7) >> 1) + 2 + 4 * (o >> 3))) & 3;
             const int ve = (int)((lw >> (8 * (k & 3))) & 15) | (he << 4), vo = (int)((lw >> (8 * (k & 3) + 4)) & 15) | (ho << 4);
             out[k] = __floats2half2_rn((float)(ve - off) * s, (float)(vo - off) * s);
         }
@@ -1082,8 +1117,11 @@ INK_EXTERN void ink_router2(const float* __restrict__ x, const float* __restrict
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const float pb = __shfl_sync(0xffffffffu, p[bi >> 5], bi & 31);
-        if ((bi & 31) == lane) s[bi >> 5] = -INFINITY;
+        const int tb = bi >> 5;  // selects, not p[bi >> 5]: a runtime index puts p and s in local memory
+        const float pb = __shfl_sync(0xffffffffu, tb == 0 ? p[0] : tb == 1 ? p[1] : tb == 2 ? p[2] : p[3], bi & 31);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if ((bi & 31) == lane && tb == t) s[t] = -INFINITY;
         sum += pb;
         if (lane == rr) mine = pb;
         if (lane == 0) sel[rr] = bi;
@@ -1230,8 +1268,11 @@ INK_EXTERN void ink_router3(const float* __restrict__ x, const float* __restrict
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const float pb = __shfl_sync(0xffffffffu, p[bi >> 5], bi & 31);
-        if ((bi & 31) == lane) s[bi >> 5] = -INFINITY;
+        const int tb = bi >> 5;  // selects, not p[bi >> 5]: a runtime index puts p and s in local memory
+        const float pb = __shfl_sync(0xffffffffu, tb == 0 ? p[0] : tb == 1 ? p[1] : tb == 2 ? p[2] : p[3], bi & 31);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if ((bi & 31) == lane && tb == t) s[t] = -INFINITY;
         sum += pb;
         if (lane == rr) mine = pb;
         if (lane == 0) sel[rr] = bi;
@@ -1584,8 +1625,11 @@ INK_EXTERN void ink_topk(const float* __restrict__ logits, const float* __restri
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const float pb = __shfl_sync(0xffffffffu, p[bi >> 5], bi & 31);
-        if ((bi & 31) == lane) s[bi >> 5] = -INFINITY;
+        const int tb = bi >> 5;  // selects, not p[bi >> 5]: a runtime index puts p and s in local memory
+        const float pb = __shfl_sync(0xffffffffu, tb == 0 ? p[0] : tb == 1 ? p[1] : tb == 2 ? p[2] : p[3], bi & 31);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if ((bi & 31) == lane && tb == t) s[t] = -INFINITY;
         sum += pb;
         if (lane == r) mine = pb;
         if (lane == 0) sel[r] = bi;

@@ -17,6 +17,8 @@ pub enum ExpertFmt {
     Nvfp4,
     /// ggml type id, native layout
     Native(u32),
+    /// ggml type id, split layout (repack::split_d): tuned decode kernels for the low-bit formats
+    Split(u32),
 }
 
 impl ExpertFmt {
@@ -26,11 +28,64 @@ impl ExpertFmt {
             ExpertFmt::Q8_0 => 0,
             ExpertFmt::Nvfp4 => 1,
             ExpertFmt::Native(id) => id as i32,
+            ExpertFmt::Split(id) => id as i32 + 64,
         }
     }
     /// runs on the tuned (repacked) kernels
     pub fn tuned(self) -> bool {
-        !matches!(self, ExpertFmt::Native(_))
+        matches!(self, ExpertFmt::Q8_0 | ExpertFmt::Nvfp4)
+    }
+    /// decode gate_up kernel and its block size
+    pub fn gate_up_kernel(self) -> (&'static str, u32) {
+        match self {
+            ExpertFmt::Q8_0 | ExpertFmt::Nvfp4 => ("ink_moe_gate_up7", 256),
+            ExpertFmt::Split(16) => ("ink_moe_gate_up_sp16", 128),
+            ExpertFmt::Split(17) => ("ink_moe_gate_up_sp17", 128),
+            ExpertFmt::Split(18) => ("ink_moe_gate_up_sp18", 128),
+            ExpertFmt::Split(21) => ("ink_moe_gate_up_sp21", 128),
+            ExpertFmt::Split(23) => ("ink_moe_gate_up_sp23", 128),
+            ExpertFmt::Split(29) => ("ink_moe_gate_up_sp29", 128),
+            ExpertFmt::Split(19) => ("ink_moe_gate_up_sp19", 128),
+            ExpertFmt::Split(22) => ("ink_moe_gate_up_sp22", 128),
+            _ => ("ink_moe_gate_up_gen", 256),
+        }
+    }
+    /// short-chain (genb) gate_up and down kernels
+    pub fn genb_kernels(gate_up: Self, down: Self) -> (&'static str, &'static str) {
+        let gu = match gate_up {
+            ExpertFmt::Split(16) => "ink_moe_gate_up_genb_sp16",
+            ExpertFmt::Split(17) => "ink_moe_gate_up_genb_sp17",
+            ExpertFmt::Split(18) => "ink_moe_gate_up_genb_sp18",
+            ExpertFmt::Split(21) => "ink_moe_gate_up_genb_sp21",
+            ExpertFmt::Split(23) => "ink_moe_gate_up_genb_sp23",
+            ExpertFmt::Split(29) => "ink_moe_gate_up_genb_sp29",
+            ExpertFmt::Split(19) => "ink_moe_gate_up_genb_sp19",
+            ExpertFmt::Split(22) => "ink_moe_gate_up_genb_sp22",
+            _ => "ink_moe_gate_up_genb",
+        };
+        let dn = match down {
+            ExpertFmt::Nvfp4 => "ink_moe_down_genb_nv",
+            ExpertFmt::Split(6) => "ink_moe_down_genb_sp6",
+            ExpertFmt::Split(7) => "ink_moe_down_genb_sp7",
+            ExpertFmt::Split(20) => "ink_moe_down_genb_sp20",
+            ExpertFmt::Split(39) => "ink_moe_down_genb_sp39",
+            ExpertFmt::Split(42) => "ink_moe_down_genb_sp42",
+            _ => "ink_moe_down_genb",
+        };
+        (gu, dn)
+    }
+    /// decode down kernel (256 threads)
+    pub fn down_kernel(self) -> &'static str {
+        match self {
+            ExpertFmt::Q8_0 => "ink_moe_down7",
+            ExpertFmt::Nvfp4 => "ink_moe_down_nv",
+            ExpertFmt::Split(6) => "ink_moe_down_sp6",
+            ExpertFmt::Split(7) => "ink_moe_down_sp7",
+            ExpertFmt::Split(20) => "ink_moe_down_sp20",
+            ExpertFmt::Split(39) => "ink_moe_down_sp39",
+            ExpertFmt::Split(42) => "ink_moe_down_sp42",
+            _ => "ink_moe_down_gen",
+        }
     }
 }
 
@@ -272,6 +327,10 @@ impl Loader<'_> {
         let (soa, fmt) = match t.ty {
             GgmlType::NVFP4 => (repack::nvfp4_soa(self.g.data(t), rows * e, k)?, ExpertFmt::Nvfp4),
             GgmlType::Q8_0 => (repack::q8_soa(self.g.data(t), rows * e, k)?, ExpertFmt::Q8_0),
+            // INKLING_NO_SPLIT=1 keeps the native layout (A/B tests of the tuned kernels)
+            ty if repack::splits(ty.id()) && std::env::var_os("INKLING_NO_SPLIT").is_none() => {
+                (repack::split_d(self.g.data(t), rows * e, k, ty.id())?, ExpertFmt::Split(ty.id()))
+            }
             ty if crate::codecs::supported(ty.id()) => {
                 let _ = (rows, e, k);
                 let qs = self.put_padded(format!("{name}#native"), self.g.data(t))?;
@@ -316,7 +375,7 @@ impl Loader<'_> {
         match fmt {
             ExpertFmt::Nvfp4 => repack::nvfp4_soa_into(self.g.data(t), rows * e, k, hq.as_mut_slice(), hs.as_mut_slice())?,
             ExpertFmt::Q8_0 => repack::q8_soa_into(self.g.data(t), rows * e, k, hq.as_mut_slice(), hs.as_mut_slice())?,
-            ExpertFmt::Native(_) => unreachable!("handled above"),
+            ExpertFmt::Native(_) | ExpertFmt::Split(_) => unreachable!("handled above"),
         }
         let scale_dev = self.raw_opt(scale)?;
         let scale_host = if self.g.tensor(scale).is_some() { Some(f32_rows(self.g, scale)?) } else { None };

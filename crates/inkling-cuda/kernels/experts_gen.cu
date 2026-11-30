@@ -4,6 +4,40 @@
 // tensor (e.g. IQ gate_up + NVFP4 down). ExpW.qs points at the tensor's blocks, ExpW.fmt is the ggml type id.
 #include "codecs.cuh"
 
+// One row's dot with the staged activations for format F: lane l8 takes groups l8 + 8i of the 72.
+template <int FM>
+__device__ __forceinline__ float gu_dot(cdc::RowP rp, const int8_t* xs, const float* xds, int l8) {
+    using namespace ex7;
+    const cdc::Tabs tb = cdc::global_tabs_x(FM);
+    float acc = 0.0f;
+#pragma unroll 3
+    for (int i = 0; i < D / 32 / 8; ++i) {
+        const int u = l8 + 8 * i;
+        const cdc::G32 q = cdc::g32x(FM, rp, u, tb);
+        const int4 a = *reinterpret_cast<const int4*>(xs + 32 * u), b = *reinterpret_cast<const int4*>(xs + 32 * u + 16);
+        const int x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        acc += cdc::g32_dot(q, x, xds[u], xds[u]);
+    }
+    return acc;
+}
+
+// One row's dot with expert t's staged hidden for format FM: lane l4 takes groups l4 + 4i of the 36.
+template <int FM>
+__device__ __forceinline__ float dn_dot(cdc::RowP rp, const int8_t* h, const float* hdt, int l4) {
+    using namespace ex7;
+    const cdc::Tabs tb = cdc::global_tabs_x(FM);
+    float acc = 0.0f;
+#pragma unroll 3
+    for (int i = 0; i < F / 32 / 4; ++i) {
+        const int u = l4 + 4 * i;
+        const cdc::G32 q = cdc::g32x(FM, rp, u, tb);
+        const int4 a = *reinterpret_cast<const int4*>(h + 32 * u), b = *reinterpret_cast<const int4*>(h + 32 * u + 16);
+        const int xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        acc += cdc::g32_dot(q, xv, hdt[2 * u], hdt[2 * u + 1]);
+    }
+    return acc;
+}
+
 // grid (F/16, k), 256 threads; warp w: features f, f+1 (f = 16 blockIdx.x + 2w); lane group g = lane/8 owns row
 // {gate f, up f, gate f+1, up f+1}[g]; lane l8 takes groups u = l8 + 8i of the 72 groups of 32 in a row.
 extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_gate_up_gen(ExpW w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
@@ -17,19 +51,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_gate_up_gen(ExpW w,
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 3, l8 = lane & 7;
     const int f = blockIdx.x * 16 + 2 * warp + (g >> 1);
     const size_t row = (size_t)e * 2 * F + (g & 1) * F + f;
-    const uint8_t* rp = w.qs + row * cdc::row_bytes(w.fmt, D);
+    const cdc::RowP rp = cdc::rowp(w.fmt, w.qs, w.sc, row, D);
     stage16(xs, xq, D, false);
     for (int i = threadIdx.x; i < D / 32; i += blockDim.x) xds[i] = xd[i];
     __syncthreads();
     float acc = 0.0f;
-#pragma unroll 3
-    for (int i = 0; i < D / 32 / 8; ++i) {
-        const int u = l8 + 8 * i;
-        const cdc::G32 q = cdc::g32(w.fmt, rp, u);
-        const int4 a = *reinterpret_cast<const int4*>(xs + 32 * u), b = *reinterpret_cast<const int4*>(xs + 32 * u + 16);
-        const int x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        acc += cdc::g32_dot(q, x, xds[u], xds[u]);
-    }
+#define INK_GU(FM) acc = gu_dot<FM>(rp, xs, xds, l8)
+    CDC_DISPATCH_X(w.fmt, INK_GU)
+#undef INK_GU
     acc += __shfl_xor_sync(0xffffffffu, acc, 4);
     acc += __shfl_xor_sync(0xffffffffu, acc, 2);
     acc += __shfl_xor_sync(0xffffffffu, acc, 1);
@@ -65,7 +94,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_down_gen(ExpW w, co
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane >> 2, l4 = lane & 3;
     const int n = blockIdx.x * 8 + warp;
     const int e = sel[t];
-    const uint8_t* rp = w.qs + ((size_t)e * D + n) * cdc::row_bytes(w.fmt, F);
+    const cdc::RowP rp = cdc::rowp(w.fmt, w.qs, w.sc, (size_t)e * D + n, F);
     float c0 = 0, c1 = 0, c2 = 0, c3 = 0, st0 = 0, st1 = 0, st2 = 0, xr = 0;
     if (lane == 0) {
         const float4 cv = *reinterpret_cast<const float4*>(cw + (size_t)n * 4);
@@ -79,14 +108,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_down_gen(ExpW w, co
     __syncthreads();
     const int8_t* h = hs + t * HS;
     float acc = 0.0f;
-#pragma unroll 3
-    for (int i = 0; i < F / 32 / 4; ++i) {
-        const int u = l4 + 4 * i;
-        const cdc::G32 q = cdc::g32(w.fmt, rp, u);
-        const int4 a = *reinterpret_cast<const int4*>(h + 32 * u), b = *reinterpret_cast<const int4*>(h + 32 * u + 16);
-        const int xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        acc += cdc::g32_dot(q, xv, hds[t][2 * u], hds[t][2 * u + 1]);
-    }
+#define INK_DN(FM) acc = dn_dot<FM>(rp, h, hds[t], l4)
+    CDC_DISPATCH_X(w.fmt, INK_DN)
+#undef INK_DN
     acc *= sw;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
@@ -180,7 +204,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_moe_gate_up_genb(ExpW w, c
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 3, l8 = lane & 7;
     const int f = blockIdx.x * 16 + 2 * warp + (g >> 1);
     const size_t row = (size_t)e * 2 * F + (g & 1) * F + f;
-    const uint8_t* rp = w.fmt > 1 ? w.qs + row * cdc::row_bytes(w.fmt, D) : nullptr;
+    const cdc::RowP rp = w.fmt > 1 ? cdc::rowp(w.fmt, w.qs, w.sc, row, D) : cdc::RowP{nullptr, nullptr};
     for (int k = 0; k < nu; ++k) {
         const int t = un->uu[ui][k] >> 3;
         stage16(xs[k], xq + (size_t)t * D, D, w.fmt == 1);
@@ -236,7 +260,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_moe_gate_up_genb(ExpW w, c
 #pragma unroll 3
         for (int i = 0; i < D / 32 / 8; ++i) {
             const int u = l8 + 8 * i;
-            const cdc::G32 q = cdc::g32(w.fmt, rp, u);
+            const cdc::G32 q = cdc::g32x(w.fmt, rp, u);
 #pragma unroll
             for (int k = 0; k < TMAX; ++k) {
                 if (k < nu) {
@@ -343,11 +367,11 @@ extern "C" __global__ void __launch_bounds__(256) ink_moe_down_genb(ExpW w, cons
             }
         }
     } else {
-        const uint8_t* rp = w.qs + row * cdc::row_bytes(w.fmt, F);
+        const cdc::RowP rp = cdc::rowp(w.fmt, w.qs, w.sc, row, F);
 #pragma unroll 3
         for (int i = 0; i < F / 32 / 4; ++i) {
             const int u = l4 + 4 * i;
-            const cdc::G32 q = cdc::g32(w.fmt, rp, u);
+            const cdc::G32 q = cdc::g32x(w.fmt, rp, u);
 #pragma unroll
             for (int k = 0; k < TMAX; ++k) {
                 if (k < nu) {

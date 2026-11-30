@@ -153,6 +153,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_gate_up7(ExpW w, co
     }
 }
 
+#ifndef INK_D7_PD
+#define INK_D7_PD 3
+#endif
 // down + expert sum + post conv + residual: grid D/8, 256 threads. Warp w owns output channel n = 8 blockIdx.x + w;
 // lane group t = lane/4 is the t-th selected expert (4 lanes per row). y_n = sum_t wts_t s_e (W_e[n] . h_t), then
 // x_n += (y_n + conv(y_n)) / sqrt(5) with the per-slot conv state; dbg (optional) gets the conv output.
@@ -183,10 +186,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_down7(ExpW w, const
         // FP4: row = 576 B = 36 uint4 -> 9 per lane (u = l4 + 4i), one ushort of scales per uint4
         const uint4* qr = reinterpret_cast<const uint4*>(w.qs + row * (F / 2));
         const unsigned short* sr = reinterpret_cast<const unsigned short*>(w.sc + row * (F / 16));
+        // software pipeline: chunk i + PD loads before chunk i decodes (the first PD before the staging); loading
+        // all 9 first measured slower (no overlap of decode and memory within a warp)
+        constexpr int PD = INK_D7_PD;
         uint4 q[9];
         unsigned short s[9];
 #pragma unroll
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < PD; ++i) {
             q[i] = __ldg(qr + l4 + 4 * i);
             s[i] = __ldg(sr + l4 + 4 * i);
         }
@@ -196,6 +202,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink_moe_down7(ExpW w, const
         const int8_t* h = hs + t * HS;
 #pragma unroll
         for (int i = 0; i < 9; ++i) {
+            if (i + PD < 9) {
+                q[i + PD] = __ldg(qr + l4 + 4 * (i + PD));
+                s[i + PD] = __ldg(sr + l4 + 4 * (i + PD));
+            }
             const int u = l4 + 4 * i;
             int4 xa, xb;
             ldx32(h + 32 * u, swz, xa, xb);

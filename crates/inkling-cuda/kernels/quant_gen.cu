@@ -35,6 +35,20 @@ struct MvGen {
     int nseg, K;
 };
 
+// A warp's row dot for format FM (0: repacked Q8_0): lane takes groups lane + 32i.
+template <int FM>
+__device__ __forceinline__ float mvg_dot(const MvSegG& s, int row, int K, int lane) {
+    float acc = 0.0f;
+    for (int g = lane; g < K / 32; g += 32) {
+        const cdc::G32 q = FM == 0 ? qg::load_group(s.w, s.wd, 0, row, K, g) : cdc::g32t(FM, s.w + row * cdc::row_bytes(FM, K), g, cdc::global_tabs(FM));
+        const int4 xa = *reinterpret_cast<const int4*>(s.xq + 32 * g), xb = *reinterpret_cast<const int4*>(s.xq + 32 * g + 16);
+        const int x[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        const float xs = s.xd[g];
+        acc += cdc::g32_dot(q, x, xs, xs);
+    }
+    return acc;
+}
+
 extern "C" __global__ void __launch_bounds__(256) ink_mv_gen(MvGen a) {
     int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     int seg = 0;
@@ -43,13 +57,13 @@ extern "C" __global__ void __launch_bounds__(256) ink_mv_gen(MvGen a) {
     const MvSegG& s = a.s[seg];
     const int K = a.K, lane = threadIdx.x & 31;
     float acc = 0.0f;
-    for (int g = lane; g < K / 32; g += 32) {
-        const cdc::G32 q = qg::load_group(s.w, s.wd, s.fmt, row, K, g);
-        const int4 xa = *reinterpret_cast<const int4*>(s.xq + 32 * g), xb = *reinterpret_cast<const int4*>(s.xq + 32 * g + 16);
-        const int x[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-        const float xs = s.xd[g];
-        acc += cdc::g32_dot(q, x, xs, xs);
+#define INK_MVG(FM) acc = mvg_dot<FM>(s, row, K, lane)
+    if (s.fmt == 0) {
+        INK_MVG(0);
+    } else {
+        CDC_DISPATCH(s.fmt, INK_MVG)
     }
+#undef INK_MVG
     acc = warp_sum(acc);
     if (lane == 0) s.y[row] = acc;
 }

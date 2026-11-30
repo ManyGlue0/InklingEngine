@@ -192,8 +192,11 @@ INK_EXTERN void ink_topk_b(const float* __restrict__ logits, const float* __rest
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const float pb = __shfl_sync(0xffffffffu, p[bi >> 5], bi & 31);
-        if ((bi & 31) == lane) s[bi >> 5] = -INFINITY;
+        const int tb = bi >> 5;  // selects, not p[bi >> 5]: a runtime index puts p and s in local memory
+        const float pb = __shfl_sync(0xffffffffu, tb == 0 ? p[0] : tb == 1 ? p[1] : tb == 2 ? p[2] : p[3], bi & 31);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if ((bi & 31) == lane && tb == t) s[t] = -INFINITY;
         sum += pb;
         if (lane == rr) mine = pb;
         if (lane == 0) sel[t * k + rr] = bi;
@@ -274,7 +277,6 @@ __device__ __forceinline__ void moe_gemm(const ExpW& W, const int8_t* __restrict
     const int e = tl.x, p0 = tl.y, cnt = tl.z;
     if (W.erange && (e < (W.erange & 0xffff) || e >= (W.erange >> 16))) return;  // expert group streamed in
     const bool fp4 = W.fmt == 1, gen = W.fmt >= 2;
-    const size_t grb = gen ? cdc::row_bytes(W.fmt, K) : 0;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int wm = warp >> 1, wn = warp & 1;
     if (tid < BT) rowsrc[tid] = tid < cnt ? (GATEUP ? alist[p0 + tid] >> 3 : p0 + tid) : -1;
@@ -348,7 +350,7 @@ __device__ __forceinline__ void moe_gemm(const ExpW& W, const int8_t* __restrict
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int idx = tid + 128 * i, r = idx >> 2, c = idx & 3;
-                const cdc::G32 q = cdc::g32(W.fmt, W.qs + wrow(r) * grb, kg + c);
+                const cdc::G32 q = cdc::g32x(W.fmt, cdc::rowp(W.fmt, W.qs, W.sc, wrow(r), K), kg + c);
                 int4* dst = reinterpret_cast<int4*>(ws + r * RS + 32 * c);
                 dst[0] = make_int4(q.q[0], q.q[1], q.q[2], q.q[3]);
                 dst[1] = make_int4(q.q[4], q.q[5], q.q[6], q.q[7]);

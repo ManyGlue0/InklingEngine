@@ -5,19 +5,26 @@
 // load up front, and reduce many values at once with warp reduce-scatter instead of one butterfly per value.
 
 // Warp reduce-scatter of N values (N power of two <= 32): returns, in lane l, the warp sum of v[l % N].
+// One halving step (stride O) and the rest. A template per step: with the steps as one nested loop, nvcc did not
+// fully unroll N = 32 and kept v in local memory (ink_mix6_3/4: 128-byte stack frame).
+template <int N, int O>
+__device__ __forceinline__ void warp_rs_step(float (&v)[N], int lane) {
+    if constexpr (O >= 1) {
+        const bool up = lane & O;
+#pragma unroll
+        for (int i = 0; i < O; ++i) {
+            const float send = up ? v[i] : v[i + O];
+            const float keep = up ? v[i + O] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+        }
+        warp_rs_step<N, O / 2>(v, lane);
+    }
+}
+
 template <int N>
 __device__ __forceinline__ float warp_rs(float (&v)[N]) {
     const int lane = threadIdx.x & 31;
-#pragma unroll
-    for (int o = N / 2; o >= 1; o >>= 1) {
-        const bool up = lane & o;
-#pragma unroll
-        for (int i = 0; i < o; ++i) {
-            const float send = up ? v[i] : v[i + o];
-            const float keep = up ? v[i + o] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
-    }
+    warp_rs_step<N, N / 2>(v, lane);
     float r = v[0];
 #pragma unroll
     for (int o = N; o < 32; o <<= 1) r += __shfl_xor_sync(0xffffffffu, r, o);
@@ -210,8 +217,12 @@ INK_EXTERN void __launch_bounds__(192) ink_router4(const float* __restrict__ x, 
             const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const float pb = __shfl_sync(0xffffffffu, p[bi >> 5], bi & 31);
-        if ((bi & 31) == lane) s[bi >> 5] = -INFINITY;
+        // selects, not p[bi >> 5]: a runtime index would put p and s in local memory
+        const int tb = bi >> 5;
+        const float pb = __shfl_sync(0xffffffffu, tb == 0 ? p[0] : tb == 1 ? p[1] : tb == 2 ? p[2] : p[3], bi & 31);
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if ((bi & 31) == lane && tb == t) s[t] = -INFINITY;
         sum += pb;
         if (lane == rr) mine = pb;
         if (lane == 0) sel[rr] = bi;

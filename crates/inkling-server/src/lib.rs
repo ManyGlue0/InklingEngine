@@ -428,39 +428,51 @@ fn validate_force_ids(budget: Option<usize>, force_ids: Option<[u32; 3]>) -> Res
 /// Detects reasoning that repeats itself word for word, the way the model loops at low temperature: the latest
 /// `WINDOW_BYTES` of reasoning text (the shortest run of recent tokens that long) seen for the `REPEATS`-th time. The
 /// reasoning is then closed like a spent reasoning budget and the model answers. The window is measured in text, not
-/// tokens (a short regex quoted three times is dozens of tokens but not a loop), and text that also appears in the
-/// prompt does not count (reviewing code, the model quotes the same lines again and again). Calibrated on 140 long
-/// generations: it fired on every verbatim loop, about one loop period after it began, and on none of the 125 normal
-/// ones.
+/// tokens (a short regex quoted three times is dozens of tokens but not a loop), and text the model was given in the
+/// prompt does not count (reviewing code, the model quotes the same lines again and again). Only user, system and tool
+/// messages count as given: clients that send the reasoning of earlier tool rounds back put the model's own loop in
+/// the prompt, and that must not excuse the loop. Calibrated on 140 long generations: it fired on every verbatim loop,
+/// about one loop period after it began, and on none of the 125 normal ones.
 #[derive(Default)]
 struct LoopGuard {
     /// reasoning tokens and their text lengths in bytes
     ids: Vec<u32>,
     len: Vec<u32>,
     seen: std::collections::HashMap<u64, u8>,
-    /// the prompt's tokens, decoded to text the first time a window repeats
-    prompt: Vec<u32>,
-    prompt_text: Option<String>,
+    /// the prompt tokens the model was given (see `given_ids`), decoded to text the first time a window repeats
+    given: Vec<u32>,
+    given_text: Option<String>,
+}
+
+/// The prompt tokens the model was given: everything but its own messages (from `<|message_model|>` to the next role
+/// token: earlier answers, reasoning and tool calls) and image rows (ids past the vocabulary).
+fn given_ids(prompt: &[u32], n_vocab: usize, model: Option<u32>, roles: &[u32]) -> Vec<u32> {
+    let mut by_model = false;
+    prompt.iter().copied().filter(|&t| {
+        if Some(t) == model {
+            by_model = true;
+        } else if roles.contains(&t) {
+            by_model = false;
+        }
+        !by_model && (t as usize) < n_vocab
+    }).collect()
 }
 
 impl LoopGuard {
     const WINDOW_BYTES: u32 = 200;
     const REPEATS: u8 = 3;
 
-    fn new(prompt: &[u32]) -> Self {
-        Self { prompt: prompt.to_vec(), ..Default::default() }
+    fn new(tok: &Tokenizer, prompt: &[u32]) -> Self {
+        let roles: Vec<u32> = ["<|message_user|>", "<|message_system|>", "<|message_tool|>"].iter().filter_map(|r| tok.token_id(r)).collect();
+        let given = given_ids(prompt, tok.n_vocab(), tok.token_id("<|message_model|>"), &roles);
+        Self { given, ..Default::default() }
     }
 
     /// Add a reasoning token; true once the reasoning loops.
     fn push(&mut self, tok: &Tokenizer, t: u32) -> bool {
         let Some(i) = self.repeat(t, tok.token_bytes(t, false).len()) else { return false };
-        let n_vocab = tok.n_vocab();
-        let prompt = &self.prompt;
-        // image rows have ids past the vocabulary
-        let text = self.prompt_text.get_or_insert_with(|| {
-            let ids: Vec<u32> = prompt.iter().copied().filter(|&t| (t as usize) < n_vocab).collect();
-            tok.decode(&ids, false)
-        });
+        let given = &self.given;
+        let text = self.given_text.get_or_insert_with(|| tok.decode(given, false));
         !text.contains(&tok.decode(&self.ids[i..], false))
     }
 
@@ -539,7 +551,7 @@ impl Run {
             constraint,
             constraint_error: None,
             reasoning_budget: if job.raw { None } else { job.reasoning_budget },
-            loop_guard: (job.loop_guard && !job.raw).then(|| LoopGuard::new(&job.prompt)),
+            loop_guard: (job.loop_guard && !job.raw).then(|| LoopGuard::new(tok, &job.prompt)),
             looped: false,
             stop: job.stop,
             hold,
@@ -1051,8 +1063,9 @@ fn request_prompt(state: &AppState, body: &Value, raw: bool, slot: &mut JobSlot)
     let image_parts = request_image_parts(messages, state.vision.is_some())?;
     let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = if tool_choice_none { None } else { body.get("tools").and_then(Value::as_array).map(|v| v.as_slice()) };
-    let text = chat::render(messages, tools, body.get("reasoning_effort"))?;
-    let ids = state.tok.encode(&text, true)?;
+    // control-token strings inside message text stay plain text (only the template's own tokens are special)
+    let rendered = chat::render_prompt(messages, tools, body.get("reasoning_effort"))?;
+    let ids = state.tok.encode_prompt(&rendered.text, &rendered.user)?;
     let images = request_images(&image_parts, slot)?;
     let n_pad = ids.iter().filter(|&&t| t == state.image_pad).count();
     if images.is_empty() && n_pad == 0 {
@@ -1962,6 +1975,16 @@ mod tests {
             fired |= snippet.iter().any(|&t| g.repeat(t, 1).is_some());
         }
         assert!(!fired);
+    }
+
+    #[test]
+    fn loop_guard_counts_only_given_text_as_quotes() {
+        // ids: 1 user, 2 system, 3 tool, 4 model, 200 past the vocabulary of 100 (an image row)
+        let prompt = [2, 10, 1, 11, 200, 12, 4, 20, 21, 3, 13, 4, 22, 1, 14];
+        // the model's own messages (an earlier round's reasoning and calls) and image rows are not given text
+        assert_eq!(given_ids(&prompt, 100, Some(4), &[1, 2, 3]), vec![2, 10, 1, 11, 12, 3, 13, 1, 14]);
+        // no model role token: everything but image rows
+        assert_eq!(given_ids(&[10, 4, 20], 30, None, &[1, 2, 3]), vec![10, 4, 20]);
     }
 
     #[test]

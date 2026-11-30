@@ -58,16 +58,16 @@ __device__ __forceinline__ void mma_s8(int (&c)[2], uint32_t a0, uint32_t a2, ui
 }
 
 // zero point of the stored unsigned values
-template <int F> __host__ __device__ constexpr int kv_off() { return F == 1 ? 32 : F == 2 ? 8 : 128; }
+template <int F> __host__ __device__ constexpr int kv_off() { return F == 1 ? 32 : F == 2 ? 8 : F == 4 ? 16 : 128; }
 
 // Raw cache data of one tile for one thread.
 template <int KF, int VF>
 struct Tile {
     // K: positions t0 + g and t0 + 8 + g. f16: 16 words (channels 32t..32t+31); quantized: per group lo / hi words
-    uint32_t k[2][KF == 0 ? 16 : KF == 3 ? 8 : KF == 1 ? 8 : 4];
+    uint32_t k[2][KF == 0 ? 16 : KF == 3 || KF == 1 || KF == 4 ? 8 : 4];
     uint2 ks[2][2];  // K scales [n-block][position 2t / 2t+1] (4 halves = 4 groups)
     // V: positions 2t, 2t+1, 8+2t, 9+2t; channels 16g..16g+15
-    uint32_t v[4][VF == 0 ? 8 : VF == 3 ? 4 : VF == 1 ? 3 : 2];
+    uint32_t v[4][VF == 0 ? 8 : VF == 3 ? 4 : VF == 1 || VF == 4 ? 3 : 2];
     __half vs[4];
 };
 
@@ -93,6 +93,9 @@ __device__ __forceinline__ void load_tile(Tile<KF, VF>& T, const KvPlanes& PK, c
                 } else if (KF == 1) {
                     T.k[nb][2 * G] = *reinterpret_cast<const uint32_t*>(PK.q + row * 64 + 16 * G + 4 * t);
                     T.k[nb][2 * G + 1] = *reinterpret_cast<const uint32_t*>(PK.hi + row * 32 + 4 * (2 * G + (t >> 1)));
+                } else if (KF == 4) {  // q5: the group's 4 hi bytes (byte t = this thread's 8 channels)
+                    T.k[nb][2 * G] = *reinterpret_cast<const uint32_t*>(PK.q + row * 64 + 16 * G + 4 * t);
+                    T.k[nb][2 * G + 1] = *reinterpret_cast<const uint32_t*>(PK.hi + row * 16 + 4 * G);
                 } else {
                     T.k[nb][G] = *reinterpret_cast<const uint32_t*>(PK.q + row * 64 + 16 * G + 4 * t);
                 }
@@ -118,19 +121,24 @@ __device__ __forceinline__ void load_tile(Tile<KF, VF>& T, const KvPlanes& PK, c
             T.v[i][0] = a.x;
             T.v[i][1] = a.y;
             if (VF == 1) T.v[i][2] = *reinterpret_cast<const uint32_t*>(PV.hi + row * 32 + 4 * g);
+            if (VF == 4) T.v[i][2] = *reinterpret_cast<const uint16_t*>(PV.hi + row * 16 + 2 * g);
         }
         if (VF != 0) T.vs[i] = PV.sc[row * 4 + (g >> 1)];
     }
 }
 
-// q6 / q4: even / odd channel bytes of a lo word (+ high bits) as unsigned values. h is the hi word already shifted
-// for this 8-channel half of its 16-channel chunk.
-__device__ __forceinline__ void unpack_eo(uint32_t lo, uint32_t h, bool q6, uint32_t& ev, uint32_t& od) {
+// q6 / q5 / q4: even / odd channel bytes of a lo word (+ high bits) as unsigned values. q6: h is the hi word already
+// shifted for this 8-channel half of its 16-channel chunk; q5: h holds the 8 channels' hi byte in its low bits.
+template <int F>
+__device__ __forceinline__ void unpack_eo(uint32_t lo, uint32_t h, uint32_t& ev, uint32_t& od) {
     ev = lo & 0x0F0F0F0Fu;
     od = (lo >> 4) & 0x0F0F0F0Fu;
-    if (q6) {
+    if (F == 1) {
         ev |= (h << 4) & 0x30303030u;
         od |= (h << 2) & 0x30303030u;
+    } else if (F == 4) {  // bit k of each nibble -> bit 4 of byte k
+        ev |= (((h & 15u) * 0x00204081u) & 0x01010101u) << 4;
+        od |= ((((h >> 4) & 15u) * 0x00204081u) & 0x01010101u) << 4;
     }
 }
 
@@ -151,7 +159,7 @@ __device__ __forceinline__ void v_deq(const uint32_t* v, __half s, uint32_t (&w)
 #pragma unroll
         for (int hw = 0; hw < 2; ++hw) {  // channels 8hw .. 8hw+7 from lo word hw
             uint32_t ev, od;
-            unpack_eo(v[hw], VF == 1 ? v[2] >> (4 * hw) : 0u, VF == 1, ev, od);
+            unpack_eo<VF>(v[hw], VF == 1 ? v[2] >> (4 * hw) : VF == 4 ? v[2] >> (8 * hw) : 0u, ev, od);
             cb[2 * hw] = prmt(ev, od, 0x5140);      // ch 0,1,2,3 of this half
             cb[2 * hw + 1] = prmt(ev, od, 0x7362);  // ch 4,5,6,7
         }
@@ -255,7 +263,8 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ sink, const 
                         b0 = cur.k[nb][2 * G];
                         b1 = cur.k[nb][2 * G + 1];
                     } else {
-                        unpack_eo(KF == 1 ? cur.k[nb][2 * G] : cur.k[nb][G], KF == 1 ? cur.k[nb][2 * G + 1] >> (4 * (t & 1)) : 0u, KF == 1, b0, b1);
+                        unpack_eo<KF>(KF == 1 || KF == 4 ? cur.k[nb][2 * G] : cur.k[nb][G],
+                                      KF == 1 ? cur.k[nb][2 * G + 1] >> (4 * (t & 1)) : KF == 4 ? cur.k[nb][2 * G + 1] >> (8 * t) : 0u, b0, b1);
                     }
                     int c[2] = {0, 0};
                     mma_s8(c, qa[G][0], qa[G][1], b0, b1);
@@ -461,6 +470,8 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_mma(const float* __re
         INK_ATTN_CASE(1, 0) INK_ATTN_CASE(1, 2) INK_ATTN_CASE(1, 3)
         INK_ATTN_CASE(2, 0) INK_ATTN_CASE(2, 1) INK_ATTN_CASE(2, 3)
         INK_ATTN_CASE(3, 0) INK_ATTN_CASE(3, 1) INK_ATTN_CASE(3, 2)
+        INK_ATTN_CASE(4, 4) INK_ATTN_CASE(0, 4) INK_ATTN_CASE(1, 4) INK_ATTN_CASE(2, 4) INK_ATTN_CASE(3, 4)
+        INK_ATTN_CASE(4, 0) INK_ATTN_CASE(4, 1) INK_ATTN_CASE(4, 2) INK_ATTN_CASE(4, 3)
         default: break;
     }
 #undef INK_ATTN_CASE

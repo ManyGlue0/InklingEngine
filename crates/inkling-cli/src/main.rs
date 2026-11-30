@@ -95,11 +95,12 @@ fn main() -> Result<()> {
              \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--repeat-penalty R] [--repeat-last-n N]\n\
              \x20               [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--parallel N]\n\
              \x20 --parallel N serves up to N requests at once (1 to 8; each gets --ctx / N of the context)\n\
+             \x20 --ctx takes 131072, 128k or 1M; the limit is 1M per stream, so --parallel 4 --ctx 4M gives 4 x 1M\n\
              \x20 serve on an address other machines can reach (--host 0.0.0.0) needs --api-key KEY (or\n\
              \x20 INKLING_API_KEY), or --insecure-no-auth to serve without one\n\
              \x20 inkling generate <model.gguf> <prompt> [max_tokens]\n\
              \x20 inkling bench <model.gguf> [--ctx N] [--fill 0,128k,512k,1M] [--kv q4,q6] [--gen N]\n\
-             \x20 commands that load the model also take --kv q4|q6|q8|f16 (KV cache type, default q6; K:V such\n\
+             \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type, default q6:q5; K:V such\n\
              \x20 as q8:q4 sets keys and values separately) and --offload auto|off|all|N (MoE layers kept in\n\
              \x20 system RAM and run on the CPU when the GPU is too small; default auto), and --draft PATH\n\
              \x20 (speculative decoding: a DFlash2 folder or a DSpark .gguf) with --draft-n N (tokens drafted per\n\
@@ -307,15 +308,16 @@ fn kvstudy(model: &str, n: usize) -> Result<()> {
         })?;
     }
     println!("== {n} tokens of llama.cpp docs + sources, KL against the f16 cache at {} positions", base.len());
-    // INKLING_KVSTUDY_FAKE=bits: also fake-quantize K/V to `bits` on top of each cache (sensitivity floor check)
+    // INKLING_KVSTUDY_FAKE=bits (or kbits:vbits, 0 = none): also fake-quantize K/V on top of each cache
     if let Ok(b) = std::env::var("INKLING_KVSTUDY_FAKE") {
+        let (kb, vb) = b.split_once(':').unwrap_or((&b, &b));
         unsafe {
-            std::env::set_var("INKLING_KQ", &b);
-            std::env::set_var("INKLING_VQ", &b);
+            std::env::set_var("INKLING_KQ", kb);
+            std::env::set_var("INKLING_VQ", vb);
         }
     }
     // INKLING_KVSTUDY=k:v,k:v,... overrides the list of cache types
-    let mut list = vec![(F16, F16), (Q8, Q8), (Q6, Q6), (Q4, Q4), (Q8, Q6), (Q8, Q4), (Q6, Q4), (Q4, Q6)];
+    let mut list = vec![(F16, F16), (Q8, Q8), (Q6, Q6), (Q6, Q5), (Q5, Q5), (Q4, Q4), (Q8, Q6), (Q8, Q4), (Q6, Q4), (Q4, Q6)];
     if let Ok(spec) = std::env::var("INKLING_KVSTUDY") {
         list.clear();
         for kv in spec.split(',') {
@@ -438,7 +440,7 @@ fn serve(model: &str, flags: &[String]) -> Result<()> {
     let opts = inkling_server::Options {
         host: get("--host").unwrap_or_else(|| "127.0.0.1".into()),
         port: num("--port")?.map(|v| v as u16).unwrap_or(8080),
-        n_ctx: num("--ctx")?.map(|v| v as usize).unwrap_or(131072),
+        n_ctx: get("--ctx").map(|v| parse_tokens(&v)).transpose()?.unwrap_or(131072),
         api_key,
         insecure_no_auth: flags.iter().any(|a| a == "--insecure-no-auth"),
         cors: flags.iter().any(|a| a == "--cors"),
@@ -733,10 +735,10 @@ fn partest(model: &str, n_gen: usize) -> Result<()> {
     // 3) single-stream generation on stream 0 (decode path) for comparison
     eng.select_stream(0)?;
     let t0 = Instant::now();
-    let single = eng.generate(&prompts[0], n_gen, &smp, |_| true)?;
+    let (single, reused) = eng.generate_ex(&prompts[0], n_gen, &smp, &mut |_| true)?;
     let dt1 = t0.elapsed().as_secs_f64();
     let same = single.iter().zip(&batch[0]).take_while(|(a, b)| a == b).count();
-    println!("single stream: {:.1} tok/s; stream 0 agrees with it for {same}/{n_gen} tokens", n_gen as f64 / dt1);
+    println!("single stream: {:.1} tok/s; stream 0 agrees with it for {same}/{n_gen} tokens ({reused} of {} prompt tokens cached)", n_gen as f64 / dt1, prompts[0].len());
     let s: String = batch[n - 1].iter().map(|&t| String::from_utf8_lossy(&tok.token_bytes(t, true)).into_owned()).collect();
     println!("stream {}: {}", n - 1, s.chars().take(240).collect::<String>().replace('\n', " "));
     // more than 6 rows run the projections on the tensor-core GEMM instead of the batched matvec (another
@@ -1220,6 +1222,12 @@ fn attnbench(depth: usize, kv: &str, iters: usize) -> Result<()> {
         seed ^= seed << 17;
         ((seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * a
     };
+    // INKLING_ATTN_T = T query tokens at positions depth - T .. depth - 1 (a verify pass): the per-token kernel
+    // (ink_attn_mma, grid.z = T) against the chain kernel, which reads the cache once for up to 5 tokens
+    let nt: usize = std::env::var("INKLING_ATTN_T").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    if nt > 1 {
+        return attnbench_chain(&gpu, depth, nt, window, cap, k, v, &kc, &vc, iters, &mut rnd);
+    }
     let q: Vec<f32> = (0..24 * 128).map(|_| rnd(3.0)).collect();
     let r: Vec<f32> = (0..24 * 16).map(|_| rnd(0.5)).collect();
     let gate: Vec<f32> = (0..24 * 128).map(|_| rnd(2.0)).collect();
@@ -1262,6 +1270,65 @@ fn attnbench(depth: usize, kv: &str, iters: usize) -> Result<()> {
         gpu.sync()?;
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         println!("  {name:<15} {us:8.1} us  {:6.0} GB/s", bytes / us / 1e3);
+    }
+    Ok(())
+}
+
+/// attnbench with `nt` query tokens: ink_attn_mma per token vs ink_attn_chain, outputs compared and timed.
+#[allow(clippy::too_many_arguments)]
+fn attnbench_chain(gpu: &Gpu, depth: usize, nt: usize, window: usize, cap: usize, k: inkling_engine::KvType, v: inkling_engine::KvType,
+                   kc: &inkling_cuda::DevBuf, vc: &inkling_cuda::DevBuf, iters: usize, rnd: &mut dyn FnMut(f32) -> f32) -> Result<()> {
+    use inkling_cuda::Arg;
+    let qstride = 2 * 24 * 128 + 24 * 16; // a qrg row: q | r | gate
+    let qrg: Vec<f32> = (0..nt * qstride).map(|i| match i % qstride { j if j < 24 * 128 => rnd(3.0), j if j < 24 * 128 + 24 * 16 => rnd(0.5), _ => rnd(2.0) }).collect();
+    let sink: Vec<f32> = (0..nt * 24).map(|_| rnd(2.0)).collect();
+    let relbias: Vec<f32> = (0..1024 * 16).map(|_| rnd(0.5)).collect();
+    let (qb, sb, relb) = (gpu.upload_f32(&qrg)?, gpu.upload_f32(&sink)?, gpu.upload_f32(&relbias)?);
+    let step = gpu.upload(inkling_cuda::as_bytes(&[0i32, (depth - nt) as i32, 0, 0]))?;
+    let out = gpu.alloc(nt * 24 * 128 * 4)?;
+    let oq = gpu.alloc(nt * 24 * 128)?;
+    let od = gpu.alloc(nt * 24 * 4 * 4)?;
+    let part = gpu.alloc(nt * 8 * 64 * 3 * 130 * 4)?;
+    let cnt = gpu.alloc(nt * 8 * 4)?;
+    let fmt = k as i32 | (v as i32) << 4;
+    let ns: u32 = std::env::var("INKLING_SPLITS").ok().and_then(|s| s.parse().ok()).unwrap_or(if depth <= 32768 { 32 } else { 64 });
+    let launch = |name: &str| {
+        let mut args = vec![
+            Arg::Ptr(qb.ptr), Arg::Ptr(qb.ptr + 24 * 128 * 4), Arg::Ptr(sb.ptr), Arg::Ptr(kc.ptr), Arg::Ptr(vc.ptr), Arg::Ptr(relb.ptr),
+            Arg::Ptr(qb.ptr + (24 * 128 + 24 * 16) * 4), Arg::Ptr(out.ptr), Arg::Ptr(oq.ptr), Arg::Ptr(od.ptr), Arg::Ptr(step.ptr),
+            Arg::I32(cap as i32), Arg::I32(window as i32), Arg::I32(1024), Arg::Ptr(part.ptr), Arg::Ptr(cnt.ptr),
+            Arg::I32(qstride as i32), Arg::I32(24), Arg::I32(fmt),
+        ];
+        if name == "ink_attn_chain" {
+            args.push(Arg::I32(nt as i32));
+            gpu.launch3(name, (8, ns, nt.div_ceil(5) as u32), 128, &args)
+        } else {
+            args.extend([Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]);
+            gpu.launch3(name, (8, ns, nt as u32), 128, &args)
+        }
+    };
+    launch("ink_attn_mma")?;
+    let a = gpu.read_f32(out.ptr, nt * 24 * 128)?;
+    gpu.write(out.ptr, &vec![0u8; nt * 24 * 128 * 4])?;
+    launch("ink_attn_chain")?;
+    let b = gpu.read_f32(out.ptr, nt * 24 * 128)?;
+    let mag = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    let worst = (0..nt).map(|t| a[t * 3072..(t + 1) * 3072].iter().zip(&b[t * 3072..(t + 1) * 3072]).fold(0f32, |m, (x, y)| m.max((x - y).abs()))).collect::<Vec<_>>();
+    let nan = b.iter().any(|x| !x.is_finite());
+    println!("depth {depth}, {nt} tokens, K {} V {}, window {window}: max |chain - mma| = {err:.2e} (max |out| {mag:.3}), per token {}{}", k.name(), v.name(), worst.iter().map(|w| format!("{w:.1e}")).collect::<Vec<_>>().join(" "), if nan { "  NON-FINITE OUTPUT" } else { "" });
+    for name in ["ink_attn_mma", "ink_attn_chain"] {
+        for _ in 0..3 {
+            launch(name)?;
+        }
+        gpu.sync()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            launch(name)?;
+        }
+        gpu.sync()?;
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("  {name:<15} {us:9.1} us");
     }
     Ok(())
 }

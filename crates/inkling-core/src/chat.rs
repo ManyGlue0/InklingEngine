@@ -74,9 +74,38 @@ fn effort_value(effort: Option<&Value>) -> Result<String> {
     Ok(if num == 0.0 { "0".into() } else { format!("{num}") })
 }
 
+/// A rendered prompt: the text and the byte ranges that came from the request (message text, reasoning, names, tool
+/// specs and arguments), in order. Tokenize it with `Tokenizer::encode_prompt`: control-token strings inside those
+/// ranges stay plain text, so message text cannot forge turn boundaries or image placeholders.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rendered {
+    pub text: String,
+    pub user: Vec<std::ops::Range<usize>>,
+}
+
+impl Rendered {
+    /// template text (its control tokens are real)
+    fn t(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+    /// request text (control-token strings in it are plain text)
+    fn u(&mut self, s: &str) {
+        if !s.is_empty() {
+            let a = self.text.len();
+            self.text.push_str(s);
+            self.user.push(a..self.text.len());
+        }
+    }
+}
+
 /// Render an OpenAI-style conversation to the prompt text (special tokens as text: tokenize with specials on).
-/// Tool-call `arguments` may be a JSON string (OpenAI wire format) or an object.
+/// Tool-call `arguments` may be a JSON string (OpenAI wire format) or an object. The server uses `render_prompt`.
 pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Option<&Value>) -> Result<String> {
+    render_prompt(messages, tools, reasoning_effort).map(|r| r.text)
+}
+
+/// As `render`, also marking which parts of the text came from the request (see `Rendered`).
+pub fn render_prompt(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Option<&Value>) -> Result<Rendered> {
     let role_token = |r: &str| -> Option<&'static str> {
         Some(match r {
             "user" => "<|message_user|>",
@@ -86,7 +115,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
             _ => return None,
         })
     };
-    let mut out = String::new();
+    let mut out = Rendered::default();
     if let Some(tools) = tools.filter(|t| !t.is_empty()) {
         let mut specs = Vec::new();
         for tool in tools {
@@ -98,15 +127,15 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
             spec.insert("type".into(), get(tool, "type").filter(|t| truthy(Some(t))).cloned().unwrap_or(Value::String("function".into())));
             specs.push(Value::Object(spec));
         }
-        out.push_str("<|message_system|>tool_declare<|content_xml|>");
-        out.push_str(&dumps(&Value::Array(specs), true));
-        out.push_str("<|end_message|>");
+        out.t("<|message_system|>tool_declare<|content_xml|>");
+        out.u(&dumps(&Value::Array(specs), true));
+        out.t("<|end_message|>");
     }
     let effort = effort_value(reasoning_effort)?;
-    let emit_effort = |out: &mut String| {
-        out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-        out.push_str(&effort);
-        out.push_str("<|end_message|>");
+    let emit_effort = |out: &mut Rendered| {
+        out.t("<|message_system|><|content_text|>Thinking effort level: ");
+        out.t(&effort);
+        out.t("<|end_message|>");
     };
     let mut effort_emitted = false;
     for msg in messages {
@@ -116,10 +145,11 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
             emit_effort(&mut out);
             effort_emitted = true;
         }
-        let mut header = rt.to_string();
+        // the role token, then the (request) name
+        let mut name = String::new();
         if role == "tool" {
             if let Some(n) = get(msg, "name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                header.push_str(n);
+                name.push_str(n);
             } else if let Some(id) = get(msg, "tool_call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 // the template appends every matching name (normally exactly one)
                 for prev in messages {
@@ -127,7 +157,7 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
                         for tc in get(prev, "tool_calls").and_then(Value::as_array).into_iter().flatten() {
                             if get(tc, "id").and_then(Value::as_str) == Some(id) {
                                 if let Some(n) = get(tc, "function").and_then(|f| get(f, "name")).and_then(Value::as_str) {
-                                    header.push_str(n);
+                                    name.push_str(n);
                                 }
                             }
                         }
@@ -136,36 +166,45 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
             }
         } else if role == "assistant" {
             if let Some(n) = get(msg, "name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                header.push_str(n);
+                name.push_str(n);
             }
         }
+        // ROLE name KIND body <|end_message|>
+        let block = |out: &mut Rendered, kind: &str, body: &str| {
+            out.t(rt);
+            out.u(&name);
+            out.t(kind);
+            out.u(body);
+            out.t("<|end_message|>");
+        };
         let tool_calls = get(msg, "tool_calls").and_then(Value::as_array).filter(|a| !a.is_empty());
         let reasoning = get(msg, "reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty());
         if role == "assistant" {
             if let Some(r) = reasoning {
-                out.push_str(&format!("{header}<|content_thinking|>{r}<|end_message|>"));
+                block(&mut out, "<|content_thinking|>", r);
             }
         }
         match get(msg, "content") {
             Some(Value::String(c)) if !c.is_empty() || !(role == "assistant" && (tool_calls.is_some() || reasoning.is_some())) => {
-                out.push_str(&format!("{header}<|content_text|>{c}<|end_message|>"));
+                block(&mut out, "<|content_text|>", c);
             }
             Some(Value::Array(parts)) if !parts.is_empty() => {
                 for part in parts {
                     match part {
-                        Value::String(t) => out.push_str(&format!("{header}<|content_text|>{t}<|end_message|>")),
+                        Value::String(t) => block(&mut out, "<|content_text|>", t),
                         _ => {
                             let ty = get(part, "type").and_then(Value::as_str);
                             match ty {
                                 None | Some("text") | Some("input_text") => {
                                     let t = get(part, "text").and_then(Value::as_str).unwrap_or("");
-                                    out.push_str(&format!("{header}<|content_text|>{t}<|end_message|>"));
+                                    block(&mut out, "<|content_text|>", t);
                                 }
                                 Some("image") | Some("input_image") | Some("image_url") => {
                                     if role != "user" && role != "tool" {
                                         bail!("Image content is only supported for user and tool messages");
                                     }
-                                    out.push_str(&format!("{header}<|content_image|><|unused_200054|><|end_message|>"));
+                                    // the image placeholder comes from the template: a real control token
+                                    block(&mut out, "<|content_image|><|unused_200054|>", "");
                                 }
                                 Some("audio") | Some("input_audio") | Some("audio_url") => bail!("Inkling 2 does not accept audio input"),
                                 Some(t) => bail!("Unsupported content part type: {t}"),
@@ -192,21 +231,25 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, reasoning_effort: Opt
                     Some(v) => v.clone(),
                 };
                 let args = args.as_object().ok_or_else(|| anyhow!("tool call arguments must be an object"))?;
-                out.push_str(&format!("<|message_model|>{name}<|content_invoke_tool_json|>"));
-                out.push_str(&format!("{{\"name\":{},\"args\":{{", dumps(&Value::String(name.into()), true)));
+                out.t("<|message_model|>");
+                out.u(name);
+                out.t("<|content_invoke_tool_json|>");
+                let mut call = format!("{{\"name\":{},\"args\":{{", dumps(&Value::String(name.into()), true));
                 let mut keys: Vec<&String> = args.keys().collect();
                 keys.sort();
                 for (i, k) in keys.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        call.push(',');
                     }
-                    out.push_str(&dumps(&Value::String((*k).clone()), false));
-                    out.push(':');
-                    out.push_str(&dumps(&args[*k], false));
+                    call.push_str(&dumps(&Value::String((*k).clone()), false));
+                    call.push(':');
+                    call.push_str(&dumps(&args[*k], false));
                 }
-                out.push_str("}}<|end_message|>");
+                call.push_str("}}");
+                out.u(&call);
+                out.t("<|end_message|>");
             }
-            out.push_str("<|content_model_end_sampling|>");
+            out.t("<|content_model_end_sampling|>");
         }
     }
     if !effort_emitted {

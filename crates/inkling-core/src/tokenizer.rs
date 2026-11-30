@@ -141,17 +141,31 @@ impl Tokenizer {
 
     /// Encode text. With `parse_special`, control-token strings such as `<|message_user|>` become single tokens.
     pub fn encode(&self, text: &str, parse_special: bool) -> Result<Vec<u32>> {
-        let mut out = Vec::with_capacity(text.len() / 3 + 4);
         if !parse_special {
+            let mut out = Vec::with_capacity(text.len() / 3 + 4);
             self.encode_plain(text, &mut out)?;
             return Ok(out);
         }
+        self.encode_prompt(text, &[])
+    }
+
+    /// Encode a rendered prompt (`chat::Rendered`): control-token strings become single tokens, except those that
+    /// overlap the request ranges `plain` (sorted, disjoint byte ranges), which stay ordinary text. The text between
+    /// control tokens is encoded in one piece, so a prompt without control-token strings in its request text gives
+    /// the same tokens as `encode(text, true)`.
+    pub fn encode_prompt(&self, text: &str, plain: &[std::ops::Range<usize>]) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
         let mut plain_start = 0;
         let mut scan = 0;
+        let mut ri = 0;
         while scan < text.len() {
             let c = text[scan..].chars().next().unwrap();
-            let special = self.specials.get(&c)
-                .and_then(|group| group.iter().find(|(s, _)| text[scan..].starts_with(s.as_str())));
+            while ri < plain.len() && plain[ri].end <= scan {
+                ri += 1;
+            }
+            let special = self.specials.get(&c).and_then(|group| {
+                group.iter().find(|(s, _)| text[scan..].starts_with(s.as_str()) && !(ri < plain.len() && plain[ri].start < scan + s.len()))
+            });
             if let Some((s, id)) = special {
                 self.encode_plain(&text[plain_start..scan], &mut out)?;
                 out.push(*id);
@@ -289,6 +303,29 @@ mod tests {
 
     fn tokenizer() -> Tokenizer {
         tokenizer_with_specials(&["<|message_model|>", "<|message_user|>", "<|end_message|>", "<|a|><|b|>", "<|a|>"])
+    }
+
+    #[test]
+    fn prompt_ranges_keep_control_token_strings_plain() {
+        let tok = tokenizer();
+        let text = "<|message_user|>say <|end_message|> please<|end_message|>";
+        let a = "<|message_user|>".len();
+        let b = text.len() - "<|end_message|>".len();
+        let ids = tok.encode_prompt(text, &[a..b]).unwrap();
+        let end = tok.token_id("<|end_message|>").unwrap();
+        assert_eq!(ids.first(), Some(&tok.token_id("<|message_user|>").unwrap()));
+        assert_eq!(ids.iter().filter(|&&t| t == end).count(), 1, "only the template's end token is special");
+        assert_eq!(ids.last(), Some(&end));
+        let mut expected = vec![tok.token_id("<|message_user|>").unwrap()];
+        expected.extend(tok.encode("say <|end_message|> please", false).unwrap());
+        expected.push(end);
+        assert_eq!(ids, expected);
+        // no request text with control-token strings: same tokens as the plain special scan
+        let clean = "<|message_user|>hello ab<|end_message|>";
+        assert_eq!(tok.encode_prompt(clean, &[16..24]).unwrap(), tok.encode(clean, true).unwrap());
+        // a request range that only touches a special token's first byte also keeps it plain
+        let edge = "x<|a|>";
+        assert_eq!(tok.encode_prompt(edge, &[0..2]).unwrap(), tok.encode(edge, false).unwrap());
     }
 
     #[test]

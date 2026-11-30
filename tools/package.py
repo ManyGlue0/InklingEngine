@@ -1,4 +1,5 @@
-"""Package a release zip: inkling-<version>-<platform>/{inkling[.exe], README.md, LICENSE, NOTICE, tools/chat.py}
+"""Package a release zip: inkling-<version>-<platform>/{inkling[.exe], README.md, CONTRIBUTING.md, LICENSE, NOTICE,
+docs/{SERVER,PERFORMANCE,MODEL}.md, docs/screenshot.png, tools/chat.py}
 plus a .sha256 file next to it.
 
 Usage: python tools/package.py <binary> <version> <platform> [out_dir]
@@ -25,6 +26,11 @@ zpath = os.path.join(out_dir, name + ".zip")
 files = [
     (binary, "inkling.exe" if binary.endswith(".exe") else "inkling", 0o755),
     (os.path.join(root, "README.md"), "README.md", 0o644),
+    (os.path.join(root, "CONTRIBUTING.md"), "CONTRIBUTING.md", 0o644),
+    (os.path.join(root, "docs", "SERVER.md"), "docs/SERVER.md", 0o644),
+    (os.path.join(root, "docs", "PERFORMANCE.md"), "docs/PERFORMANCE.md", 0o644),
+    (os.path.join(root, "docs", "MODEL.md"), "docs/MODEL.md", 0o644),
+    (os.path.join(root, "docs", "screenshot.png"), "docs/screenshot.png", 0o644),
     (os.path.join(root, "LICENSE"), "LICENSE", 0o644),
     (os.path.join(root, "NOTICE"), "NOTICE", 0o644),
     (os.path.join(root, "tools", "chat.py"), "tools/chat.py", 0o644),

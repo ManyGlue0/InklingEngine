@@ -63,6 +63,7 @@ pub enum KvType {
     Q6 = 1,
     Q4 = 2,
     Q8 = 3,
+    Q5 = 4,
 }
 
 impl KvType {
@@ -73,6 +74,7 @@ impl KvType {
             KvType::Q6 => 104,
             KvType::Q4 => 72,
             KvType::Q8 => 136,
+            KvType::Q5 => 88,
         }
     }
     pub fn name(self) -> &'static str {
@@ -81,6 +83,7 @@ impl KvType {
             KvType::Q6 => "q6",
             KvType::Q4 => "q4",
             KvType::Q8 => "q8",
+            KvType::Q5 => "q5",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
@@ -88,15 +91,17 @@ impl KvType {
             "f16" | "fp16" | "16" => KvType::F16,
             "q8" | "q8_0" | "8" => KvType::Q8,
             "q6" | "6" => KvType::Q6,
+            "q5" | "5" => KvType::Q5,
             "q4" | "q4_0" | "4" => KvType::Q4,
-            _ => anyhow::bail!("unknown KV cache type `{s}` (expected q4, q6, q8 or f16)"),
+            _ => anyhow::bail!("unknown KV cache type `{s}` (expected q4, q5, q6, q8 or f16)"),
         })
     }
-    /// K and V types from INKLING_KV (both), INKLING_KV_K / INKLING_KV_V (each); default q6
+    /// K and V types from INKLING_KV (both), INKLING_KV_K / INKLING_KV_V (each); default q6 keys, q5 values (KV
+    /// study: the same KL against an f16 cache as q6:q6, 12 instead of 13 KiB per token)
     pub fn from_env() -> Result<(Self, Self)> {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| Self::parse(&v)).transpose();
-        let both = get("INKLING_KV")?.unwrap_or(KvType::Q6);
-        Ok((get("INKLING_KV_K")?.unwrap_or(both), get("INKLING_KV_V")?.unwrap_or(both)))
+        let both = get("INKLING_KV")?;
+        Ok((get("INKLING_KV_K")?.or(both).unwrap_or(KvType::Q6), get("INKLING_KV_V")?.or(both).unwrap_or(KvType::Q5)))
     }
 }
 
@@ -368,8 +373,18 @@ impl Engine {
                 && cfg.n_head == 24 && cfg.n_head_kv == 8 && cfg.n_rel == 16,
             "unsupported model dimensions"
         );
-        ensure!(n_ctx >= 1 && total_ctx <= cfg.context_length * n_streams, "--ctx {total_ctx} is outside the model's range (1 to {})", cfg.context_length);
-        ensure!(n_ctx <= cfg.context_length, "--ctx {n_ctx} per stream is outside the model's range (1 to {})", cfg.context_length);
+        // the model's limit applies to each stream: --parallel 4 --ctx 4M gives four streams of 1M
+        let max = cfg.context_length;
+        if n_streams > 1 {
+            ensure!(
+                total_ctx <= max * n_streams,
+                "--ctx {total_ctx} would give each of the {n_streams} streams {n_ctx} positions; the model allows at most {max} per \
+                 stream (--ctx {} for {n_streams} streams)",
+                max * n_streams
+            );
+        } else {
+            ensure!(n_ctx <= max, "--ctx {n_ctx} is outside the model's range (1 to {max})");
+        }
         let gpu = Gpu::new(0)?;
         let d = cfg.n_embd;
         let kvw = cfg.n_head_kv * cfg.head_dim;
@@ -395,6 +410,18 @@ impl Engine {
         // INKLING_VRAM_LIMIT simulates a smaller card; the planner moves MoE layers to the CPU until the rest fits
         // (and checks that system RAM can hold them)
         let vram_free = offload::effective_free_vram(free_at_start, gpu.total_vram()?)?;
+        // parallel streams keep every layer on the GPU: say so instead of the planner's offload advice
+        if n_streams > 1 && std::env::var_os("INKLING_SKIP_VRAM_CHECK").is_none() {
+            let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+            ensure!(
+                vram_free >= base_need + VRAM_MARGIN,
+                "not enough free GPU memory for {n_streams} parallel streams of {n_ctx} positions: {:.1} GiB free, about {:.1} \
+                 GiB needed (--parallel keeps the whole model on the GPU). Use a smaller --ctx, fewer streams or a smaller KV \
+                 cache (--kv q4).",
+                gib(vram_free),
+                gib(base_need + VRAM_MARGIN)
+            );
+        }
         let plan = offload::plan(&g, &cfg, base_need, vram_free, VRAM_MARGIN, n_ctx)?;
         let need = plan.vram_need;
         let what = if n_streams > 1 { format!("this model with {n_streams} streams of {n_ctx} positions") } else { format!("this model at context {n_ctx}") };
@@ -419,7 +446,7 @@ impl Engine {
             // sliding-window ring: a prefill chunk writes its K/V before attending, so window + chunk - 1 must fit
             let swa = cfg.is_swa[slot_phys[s]];
             let cap = if swa { (cfg.n_swa + prefill::PREFILL_CHUNK).min(n_ctx) } else { n_ctx };
-            // full-attention slots grow with the context and use the chosen format (default q6, KV study: ~q8
+            // full-attention slots grow with the context and use the chosen format (default q6 keys, q5 values; KV study: ~q8
             // quality); sliding-window rings stay f16 (fixed size)
             let (fk, fv) = if swa { (KvType::F16, KvType::F16) } else { (kv_k, kv_v) };
             let kv_fmt = fk as i32 | (fv as i32) << 4;
@@ -706,9 +733,9 @@ impl Engine {
                     // the decode path for layers with a natively stored tensor: two kernels via hq / hd
                     let hq = self.gpu.alloc(k * f)?;
                     let hd = self.gpu.alloc(k * f / 16 * F32)?;
-                    let gu = if lw.gate_up.fmt.tuned() { "ink_moe_gate_up7" } else { "ink_moe_gate_up_gen" };
-                    let dn = if lw.down.fmt.tuned() { "ink_moe_down7" } else { "ink_moe_down_gen" };
-                    self.gpu.launch(gu, ((f / 16) as u32, k as u32), 256, &[
+                    let (gu, gu_threads) = lw.gate_up.fmt.gate_up_kernel();
+                    let dn = lw.down.fmt.down_kernel();
+                    self.gpu.launch(gu, ((f / 16) as u32, k as u32), gu_threads, &[
                         Arg::Exp(ew(lw.gate_up)), Arg::Ptr(xq.ptr), Arg::Ptr(xd.ptr), Arg::Ptr(selb.ptr), Arg::Ptr(hq.ptr), Arg::Ptr(hd.ptr),
                         Arg::F32(self.cfg.situ_beta), Arg::F32(self.cfg.situ_linear_beta),
                     ])?;
@@ -826,7 +853,8 @@ impl Engine {
             a.s[i] = MvSegB { w, x, y, n: n as i32, f32w };
             rows += n;
         }
-        self.gpu.launch("ink_mv_bf16", (rows.div_ceil(8) as u32, 1), 256, &[Arg::MvB(a)])
+        ensure!(k % 8 == 0, "mv_bf16: K % 8");
+        self.gpu.launch("ink_mv_bf16", (rows as u32, 1), 288, &[Arg::MvB(a)])
     }
 
     /// Post conv over the sum of `nparts` inputs (D apart), written to x (accumulate) or replacing x.
@@ -1039,9 +1067,9 @@ impl Engine {
             } else {
                 // two kernels; each tensor runs on the tuned v7 kernel or the generic one for its format
                 let (hq, hd) = (a.hq.q.ptr, a.hq.d.ptr);
-                let gu_kernel = if lw.gate_up.fmt.tuned() { "ink_moe_gate_up7" } else { "ink_moe_gate_up_gen" };
-                let dn_kernel = if lw.down.fmt.tuned() { "ink_moe_down7" } else { "ink_moe_down_gen" };
-                self.gpu.launch(gu_kernel, ((cfg.n_ff_exp / 16) as u32, k as u32), 256, &[
+                let (gu_kernel, gu_threads) = lw.gate_up.fmt.gate_up_kernel();
+                let dn_kernel = lw.down.fmt.down_kernel();
+                self.gpu.launch(gu_kernel, ((cfg.n_ff_exp / 16) as u32, k as u32), gu_threads, &[
                     Arg::Exp(ew(lw.gate_up)), Arg::Ptr(fq.0), Arg::Ptr(fq.1), Arg::Ptr(a.sel.ptr), Arg::Ptr(hq), Arg::Ptr(hd),
                     Arg::F32(cfg.situ_beta), Arg::F32(cfg.situ_linear_beta),
                 ])?;

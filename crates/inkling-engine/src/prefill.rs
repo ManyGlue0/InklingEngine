@@ -559,20 +559,28 @@ impl Engine {
             self.conv_adv(vraw, conv_v, kvw, t, hist(1), o.rt, cs)?;
             let window = if lw.is_swa { cfg.n_swa as i32 } else { 0 };
             let (oq, od) = p.attq.at(0);
-            // short chunks (speculative verify): the decode attention per token with decode's position splits (the
-            // prefill kernel would run only n_head blocks); INKLING_PRE_ATTN=split|mma|prefill forces a kernel
+            // short chunks (speculative verify): decode attention with decode's position splits (the prefill kernel
+            // would run only n_head blocks), the chain kernel for one stream's tokens, else one token per grid slice;
+            // INKLING_PRE_ATTN=split|mma|prefill forces a kernel
             let pre_attn = std::env::var("INKLING_PRE_ATTN").ok();
             let short = (t <= 16 && pre_attn.as_deref() != Some("prefill")) || o.rt != 0;
             if short || matches!(pre_attn.as_deref(), Some("split" | "mma")) {
                 let splits = if short { self.attn_splits as usize } else { PRE_SPLITS };
-                let k = if pre_attn.as_deref() == Some("split") && o.rt == 0 { "ink_attn_split" } else { "ink_attn_mma" };
-                self.gpu.launch3(k, (cfg.n_head_kv as u32, splits as u32, t as u32), 128, &[
-                Arg::Ptr(p.qrg.ptr), Arg::Ptr(p.qrg.at(qd * F32)), Arg::Ptr(p.sink.ptr), Arg::Ptr(slot.k.ptr), Arg::Ptr(slot.v.ptr),
-                Arg::Ptr(lw.rel_bias), Arg::Ptr(p.qrg.at((qd + cfg.n_head * cfg.n_rel) * F32)), Arg::Ptr(p.att.ptr), Arg::Ptr(oq), Arg::Ptr(od),
-                Arg::Ptr(p.step.ptr), Arg::I32(slot.kv_cap as i32), Arg::I32(window), Arg::I32(cfg.rel_extent as i32),
-                Arg::Ptr(p.part.ptr), Arg::Ptr(p.cnt.ptr), Arg::I32(qs as i32), Arg::I32(ss as i32), Arg::I32(slot.kv_fmt),
-                Arg::Ptr(o.rt), Arg::Ptr(ks as u64), Arg::Ptr(vs as u64),
-            ])?;
+                let mut args = vec![
+                    Arg::Ptr(p.qrg.ptr), Arg::Ptr(p.qrg.at(qd * F32)), Arg::Ptr(p.sink.ptr), Arg::Ptr(slot.k.ptr), Arg::Ptr(slot.v.ptr),
+                    Arg::Ptr(lw.rel_bias), Arg::Ptr(p.qrg.at((qd + cfg.n_head * cfg.n_rel) * F32)), Arg::Ptr(p.att.ptr), Arg::Ptr(oq), Arg::Ptr(od),
+                    Arg::Ptr(p.step.ptr), Arg::I32(slot.kv_cap as i32), Arg::I32(window), Arg::I32(cfg.rel_extent as i32),
+                    Arg::Ptr(p.part.ptr), Arg::Ptr(p.cnt.ptr), Arg::I32(qs as i32), Arg::I32(ss as i32), Arg::I32(slot.kv_fmt),
+                ];
+                if short && o.rt == 0 && t > 1 && pre_attn.is_none() {
+                    // consecutive tokens of one stream: up to 5 per block read the cache once (decode_attn3.cu)
+                    args.push(Arg::I32(t as i32));
+                    self.gpu.launch3("ink_attn_chain", (cfg.n_head_kv as u32, splits as u32, t.div_ceil(5) as u32), 128, &args)?;
+                } else {
+                    let k = if pre_attn.as_deref() == Some("split") && o.rt == 0 { "ink_attn_split" } else { "ink_attn_mma" };
+                    args.extend([Arg::Ptr(o.rt), Arg::Ptr(ks as u64), Arg::Ptr(vs as u64)]);
+                    self.gpu.launch3(k, (cfg.n_head_kv as u32, splits as u32, t as u32), 128, &args)?;
+                }
             } else {
                 self.gpu.launch("ink_attn_prefill", (t.div_ceil(64) as u32, cfg.n_head as u32), 128, &[
                     Arg::Ptr(p.qrg.ptr), Arg::I32(qs as i32), Arg::I32(qd as i32), Arg::I32((qd + cfg.n_head * cfg.n_rel) as i32),
@@ -632,11 +640,12 @@ impl Engine {
                 let (hq, hd) = p.hq.at(0);
                 let un = p.alist.ptr; // the union (genb::Union, 641 ints) in the routing scratch
                 self.gpu.launch("ink_moe_union_genb", (1, 1), 64, &[Arg::Ptr(p.sel.ptr), Arg::I32(t as i32), Arg::Ptr(un)])?;
-                self.gpu.launch("ink_moe_gate_up_genb", ((cfg.n_ff_exp / 16) as u32, (8 * t) as u32), 256, &[
+                let (gu_k, dn_k) = weights::ExpertFmt::genb_kernels(lw.gate_up.fmt, lw.down.fmt);
+                self.gpu.launch(gu_k, ((cfg.n_ff_exp / 16) as u32, (8 * t) as u32), 256, &[
                     Arg::Exp(ew(lw.gate_up)), Arg::Ptr(fq.0), Arg::Ptr(fq.1), Arg::Ptr(un), Arg::Ptr(hq), Arg::Ptr(hd),
                     Arg::F32(cfg.situ_beta), Arg::F32(cfg.situ_linear_beta),
                 ])?;
-                self.gpu.launch("ink_moe_down_genb", ((d / 64) as u32, (8 * t) as u32), 256, &[
+                self.gpu.launch(dn_k, ((d / 64) as u32, (8 * t) as u32), 256, &[
                     Arg::Exp(ew(lw.down)), Arg::Ptr(hq), Arg::Ptr(hd), Arg::Ptr(un), Arg::Ptr(p.ya.ptr),
                 ])?;
                 self.gpu.launch("ink_moe_sum_genb", ((d / 8) as u32, 1), 256, &[
