@@ -17,6 +17,7 @@ struct SampleParams {
     unsigned long long seed;
     float repeat_penalty, presence_penalty, frequency_penalty;
     int last_n;
+    int ban;  // token never sampled (-1: none)
 };
 
 namespace smp {
@@ -42,6 +43,11 @@ __device__ __forceinline__ void sample_body(float* __restrict__ x, int n, const 
     __shared__ int s_tok;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const SampleParams p = *P;
+
+    if (p.ban >= 0 && p.ban < n) {
+        if (tid == 0) x[p.ban] = -INFINITY;
+        __syncthreads();
+    }
 
     if (p.last_n > 0 && (p.repeat_penalty != 1.0f || p.presence_penalty != 0.0f || p.frequency_penalty != 0.0f)) {
         int* wt = ci;  // reuse the candidate index buffer

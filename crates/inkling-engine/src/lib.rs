@@ -5,6 +5,7 @@
 //! kernel that computes them (depth-attention mix, norms, attention output, expert gate_up).
 
 mod codec_tables;
+pub mod train;
 pub mod codecs;
 pub mod cpu_moe;
 mod dflash2;
@@ -187,11 +188,13 @@ pub struct Sampling {
     pub frequency_penalty: f32,
     /// penalty window (clamped to 1024; 0 = off)
     pub last_n: i32,
+    /// a token never sampled (-1: none), e.g. the reasoning opener once the server has closed the reasoning
+    pub ban: i32,
 }
 
 impl Sampling {
     pub fn greedy() -> Self {
-        Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, last_n: 0 }
+        Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, last_n: 0, ban: -1 }
     }
 }
 

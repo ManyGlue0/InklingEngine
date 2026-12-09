@@ -57,6 +57,8 @@ thorough:
 | `inkling codectest <model> out/` + `python tools/codec_oracle.py <model> out/` | every weight format: CUDA = CPU = gguf-py, bit for bit |
 | `inkling validate <model> <dump>` | logits against the reference llama.cpp, token by token (add `--prefill` for the batched path) |
 | `inkling kvstudy <model> [tokens]` | KV cache formats against an f16 cache |
+| `inkling traintest <model> <dump> [tokens]` | the training forward pass against the reference llama.cpp's logits (KL, top-1) |
+| `inkling traintest <model> <dump> 64 out/` + `python tools/train_oracle.py <model> --compare out/` | training: the LoRA gradients of every layer against PyTorch autograd (same adapter, tokens and expert choices) |
 | `inkling rendertest tests/data/chat_cases.json` | the chat renderer, compared with `python tools/chat_oracle.py tests/data/chat_template.jinja tests/data/chat_cases.json` |
 
 Rules of thumb:

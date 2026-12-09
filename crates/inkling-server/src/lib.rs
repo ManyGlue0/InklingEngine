@@ -91,6 +91,8 @@ struct Job {
     images: Vec<(usize, Arc<Image>)>,
     /// JSON schema the answer must follow (response_format), or None
     schema: Option<Value>,
+    /// the request offers tools: a closed reasoning must leave the model free to call one
+    tools: bool,
     tx: mpsc::UnboundedSender<Out>,
 }
 
@@ -634,6 +636,10 @@ struct Run {
     n: usize,
     thinking_tokens: usize,
     forced_once: bool,
+    /// `<|content_thinking|>`: after a forced close it is never sampled again (the reasoning stays closed)
+    think_id: Option<u32>,
+    /// the request offers tools: a forced close stops at `<|message_model|>`, so the model can answer or call one
+    tools: bool,
     length_limited: bool,
     /// what the last token asked for
     action: ReasoningAction,
@@ -681,6 +687,8 @@ impl Run {
             n: 0,
             thinking_tokens: 0,
             forced_once: false,
+            think_id: tok.token_id("<|content_thinking|>"),
+            tools: job.tools && !job.raw,
             length_limited: false,
             action: ReasoningAction::Continue,
             exact: false,
@@ -813,9 +821,15 @@ impl Run {
             ReasoningAction::ForceClose => self.forced_once = true,
         }
         self.prompt.extend(out);
-        // Forced headers consume the same output/context allowance as sampled tokens.
+        // Forced headers consume the same output/context allowance as sampled tokens. With tools the close stops at
+        // `<|message_model|>` (a tool call is `<|message_model|>name<|content_invoke_tool_json|>...`), else it also
+        // opens the text answer. The model would reopen the reasoning right away, so from here on it may not.
         let force_ids = force_ids.context("reasoning budget closure tokens missing")?;
-        let count = forced_token_count(self.prompt.len(), n_ctx, self.max_new, self.n);
+        let n_force = if self.tools { 2 } else { 3 };
+        if let Some(id) = self.think_id {
+            self.sampling.ban = id as i32;
+        }
+        let count = forced_token_count(self.prompt.len(), n_ctx, self.max_new, self.n).min(n_force);
         for id in force_ids.into_iter().take(count) {
             self.prompt.push(id);
             self.n += 1;
@@ -827,7 +841,7 @@ impl Run {
                 return Ok(false);
             }
         }
-        if count < force_ids.len() {
+        if count < n_force {
             self.length_limited = true;
             return Ok(false);
         }
@@ -1118,6 +1132,7 @@ struct Req {
     stream: bool,
     include_usage: bool,
     schema: Option<Value>,
+    tools: bool,
 }
 
 /// Bytes of an image reference: a `data:` URL or bare base64.
@@ -1232,11 +1247,22 @@ fn request_prompt(state: &AppState, body: &Value, raw: bool, slot: &mut JobSlot)
     Ok((out, placed))
 }
 
+/// `reasoning_effort` "none" (or 0). The template only tells the model "Thinking effort level: 0", and the model
+/// still reasons about as much as at "low", so the server also closes its reasoning at once (a budget of 0).
+fn effort_is_none(body: &Value) -> bool {
+    match body.get("reasoning_effort") {
+        Some(Value::String(s)) => s.trim() == "none",
+        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+        _ => false,
+    }
+}
+
 fn request_reasoning_budget(body: &Value, raw: bool, default: Option<usize>) -> Result<Option<usize>> {
     if raw {
         return Ok(None);
     }
     match body.get("thinking_token_budget") {
+        None | Some(Value::Null) if effort_is_none(body) => Ok(Some(0)),
         None | Some(Value::Null) => Ok(default),
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some)
             .ok_or_else(|| anyhow!("thinking_token_budget must be a non-negative integer")),
@@ -1308,6 +1334,7 @@ fn parse_request(state: &AppState, body: &Value, raw: bool, slot: &mut JobSlot) 
         presence_penalty: f("presence_penalty", 0.0),
         frequency_penalty: f("frequency_penalty", 0.0),
         last_n: body.get("repeat_last_n").and_then(Value::as_i64).map(|v| v.clamp(0, 1024) as i32).unwrap_or(d.repeat_last_n),
+        ban: -1,
     };
     if !(sampling.repeat_penalty > 0.0) {
         return Err(anyhow!("repeat_penalty must be positive"));
@@ -1315,7 +1342,9 @@ fn parse_request(state: &AppState, body: &Value, raw: bool, slot: &mut JobSlot) 
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let schema = if raw { None } else { structured::requested_schema(body)? };
-    Ok(Req { prompt, images, max_new, reasoning_budget, sampling, stop, stream, include_usage, schema })
+    let tools = !raw && body.get("tool_choice").and_then(Value::as_str) != Some("none")
+        && body.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+    Ok(Req { prompt, images, max_new, reasoning_budget, sampling, stop, stream, include_usage, schema, tools })
 }
 
 fn usage(prompt_tokens: usize, cached: usize, completion: usize) -> Value {
@@ -1472,7 +1501,7 @@ async fn start(state: Arc<AppState>, headers: HeaderMap, body: Body, raw: bool) 
     let (tx, rx) = mpsc::unbounded_channel();
     let stream = req.stream;
     let include_usage = req.include_usage;
-    if let Err(e) = state.jobs.try_send(Job { slot, prompt: req.prompt, images: req.images, max_new: req.max_new, reasoning_budget: req.reasoning_budget, loop_guard: state.opts.loop_guard && state.force_ids.is_some(), schema: req.schema, sampling: req.sampling, stop: req.stop, raw, tx }) {
+    if let Err(e) = state.jobs.try_send(Job { slot, prompt: req.prompt, images: req.images, max_new: req.max_new, reasoning_budget: req.reasoning_budget, loop_guard: state.opts.loop_guard && state.force_ids.is_some(), schema: req.schema, tools: req.tools, sampling: req.sampling, stop: req.stop, raw, tx }) {
         return match e {
             std::sync::mpsc::TrySendError::Full(_) => err(StatusCode::SERVICE_UNAVAILABLE, "GPU queue is full"),
             std::sync::mpsc::TrySendError::Disconnected(_) => err(StatusCode::SERVICE_UNAVAILABLE, "GPU worker is not running"),
@@ -2216,6 +2245,14 @@ mod tests {
         assert_eq!(request_reasoning_budget(&json!({"thinking_token_budget": 0}), false, Some(5)).unwrap(), Some(0));
         assert_eq!(request_reasoning_budget(&json!({"thinking_token_budget": 8}), false, Some(5)).unwrap(), Some(8));
         assert_eq!(request_reasoning_budget(&json!({}), true, Some(5)).unwrap(), None);
+        // effort "none" (or 0) closes the reasoning at once unless the request sets its own budget
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": "none"}), false, None).unwrap(), Some(0));
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": 0}), false, Some(5)).unwrap(), Some(0));
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": 0.0, "thinking_token_budget": null}), false, None).unwrap(), Some(0));
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": "none", "thinking_token_budget": 50}), false, None).unwrap(), Some(50));
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": "low"}), false, None).unwrap(), None);
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": 0.2}), false, None).unwrap(), None);
+        assert_eq!(request_reasoning_budget(&json!({"reasoning_effort": "none"}), true, None).unwrap(), None);
         assert_eq!(request_reasoning_budget(&json!({"thinking_token_budget": 0}), true, Some(5)).unwrap(), None);
     }
 

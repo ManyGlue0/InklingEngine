@@ -77,6 +77,8 @@ command; the server's flags and API are in [docs/SERVER.md](docs/SERVER.md).
 - **LoRA adapters:** `--lora` loads adapters in llama.cpp's GGUF format on top of any model file, such as Hugging
   Face's [pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF), trained to make the model a
   more efficient [pi](https://github.com/earendil-works/pi) coding agent. [Details](docs/PERFORMANCE.md#lora-adapters).
+- **Fine-tuning:** `inkling train` trains a LoRA adapter on your own GPU (24 GB) from a Hugging Face dataset id or
+  local files, in whatever chat format they come in, and writes it for `--lora`. [Guide](docs/TRAINING.md).
 - **Smaller GPUs:** when the model does not fit, the experts of some layers stay in system RAM and run on the CPU.
   8 GB of VRAM is the practical minimum. [Offload numbers](docs/PERFORMANCE.md#smaller-gpus-cpu-offload).
 - **Every file format, natively:** NVFP4, MXFP4, Q8_0, Q5_0/Q5_1, the K-quants, all IQ formats and Unsloth's Q2_0,
@@ -113,6 +115,8 @@ AD-IQ1_S run too. Every file's numbers, including the KL against llama.cpp, are 
   engine uses about 17.4 GiB at an 8k context, 18.8 GiB at 128k and 20.4 GiB at 256k (+0.7 GiB with `--mmproj`).
 - **Smaller GPUs:** enough free system RAM for the offloaded experts plus 2 GiB (with UD-Q4_K_XL on an 8 GB card,
   about 15 GB). The engine checks free VRAM and RAM at startup and refuses, with a message, when they do not suffice.
+- **Training** (`inkling train`): compute capability 8.0 or newer (RTX 30xx and later) and the whole model in VRAM,
+  so a 24 GB card for UD-Q4_K_XL. [Details](docs/TRAINING.md#memory-and-speed).
 - **Driver:** a recent NVIDIA driver with CUDA 12.8+ support. Linux needs glibc 2.34+ (Ubuntu 22.04, Debian 12,
   Fedora 35, RHEL 9 or newer); WSL2 works.
 
@@ -139,6 +143,7 @@ correctness checks.
 - [docs/SERVER.md](docs/SERVER.md): server flags, API, security, environment variables.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): every file's speed and accuracy, KV formats, speculative decoding,
   parallel requests, CPU offload, `bench`, and how the engine works.
+- [docs/TRAINING.md](docs/TRAINING.md): `inkling train`: datasets, options, memory and speed.
 - [docs/MODEL.md](docs/MODEL.md): the forward pass the kernels implement.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, checking a change, reporting problems.
 

@@ -81,6 +81,8 @@ fn main() -> Result<()> {
         Some("rendertest") if args.len() > 1 => rendertest(&args[1]),
         Some("visiontest") if args.len() > 2 => visiontest(&args[1], &args[2], args.get(3).and_then(|s| s.parse().ok()).unwrap_or(400)),
         Some("serve") if args.len() > 1 => serve(&args[1], &args[2..]),
+        Some("train") => inkling_train::cli(&args[1..]),
+        Some("traintest") if args.len() > 2 => traintest(&args[1], &args[2], args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256), args.get(4).map(|s| s.as_str())),
         Some("bench") if args.len() > 1 => bench(&args[1], &args[2..]),
         Some("spectest") if args.len() > 2 => spectest(&args[1], &args[2], args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3), args.get(4).and_then(|s| s.parse().ok()).unwrap_or(256)),
         Some("chaintest") if args.len() > 1 => chaintest(&args[1]),
@@ -104,6 +106,8 @@ fn main() -> Result<()> {
              \x20 INKLING_API_KEY), or --insecure-no-auth to serve without one\n\
              \x20 inkling generate <model.gguf> <prompt> [max_tokens]\n\
              \x20 inkling bench <model.gguf> [--ctx N] [--fill 0,128k,512k,1M] [--kv q4,q6] [--gen N]\n\
+             \x20 inkling train <model.gguf> --data DATASET [--out ADAPTER.gguf] [--dry-run]: train a LoRA adapter on\n\
+             \x20 your GPU from a Hugging Face dataset id or local files (inkling train --help lists the options)\n\
              \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type, default q6; K:V such\n\
              \x20 as q8:q4 sets keys and values separately) and --offload auto|off|all|N (MoE layers kept in\n\
              \x20 system RAM and run on the CPU when the GPU is too small; default auto), and --draft PATH\n\
@@ -111,7 +115,7 @@ fn main() -> Result<()> {
              \x20 step, 1 to 7, default 3), and --lora FILE (a LoRA adapter GGUF in llama.cpp's format, applied to the\n\
              \x20 attention projections at runtime)\n\
              \x20 inkling inspect <model.gguf> | tokenize <model.gguf> <file> [--special] | vraminfo | smoke | --version\n\n\
-             developer checks: validate, kvstudy, cachetest, rendertest, gemmtest, visiontest (see README)",
+             developer checks: validate, kvstudy, cachetest, rendertest, gemmtest, visiontest, traintest (see CONTRIBUTING.md)",
             env!("CARGO_PKG_VERSION")
         ),
     }
@@ -130,6 +134,7 @@ fn sampling_from_env() -> inkling_engine::Sampling {
         presence_penalty: f("INKLING_PRESENCE_PENALTY", 0.0),
         frequency_penalty: f("INKLING_FREQUENCY_PENALTY", 0.0),
         last_n: f("INKLING_REPEAT_LAST_N", 64.0) as i32,
+        ban: -1,
     }
 }
 
@@ -960,6 +965,98 @@ fn validate_prefill(model: &str, dump: &str) -> Result<()> {
     kls.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!("--- prefill {t_n} tokens: mean KL {mean:.5}, median {:.6}, p99 {:.4}, top-1 agreement {agree}/{t_n} ({:.0} ms incl. logits readback)",
         kls[t_n / 2], kls[(t_n * 99 / 100).min(t_n - 1)], el * 1e3);
+    Ok(())
+}
+
+/// Training forward pass against llama.cpp's logits (KL, top-1) on the first `n` tokens of a dump.
+fn traintest(model: &str, dump: &str, n: usize, grad_dir: Option<&str>) -> Result<()> {
+    use inkling_core::npy;
+    let dir = std::path::Path::new(dump);
+    let toks = npy::read(dir.join("tokens.npy"))?;
+    let ref_logits = npy::read(dir.join("logits.npy"))?;
+    let n = n.min(toks.data.len());
+    let tokens: Vec<u32> = toks.data[..n].iter().map(|&x| x as u32).collect();
+    let eng = inkling_engine::Engine::load(model, 4096)?;
+    if let Some(il) = grad_dir.and_then(|g| g.strip_prefix("--bench=")) {
+        let mut tr = inkling_engine::train::Trainer::new(&eng, n, None)?;
+        return tr.bench_gemm(il.parse()?);
+    }
+    if let Some(dir) = grad_dir {
+        // LoRA gradients for tools/train_oracle.py --compare DIR: random adapter (rank 8, scale 2), every position trained
+        let rank = 8;
+        let lora = inkling_engine::train::Lora::new(&eng.gpu, &eng.cfg, rank, 2.0 * rank as f32)?;
+        let mut rng = 0x9E3779B97F4A7C15u64;
+        let mut normal = || {
+            let mut u = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+            };
+            let (a, b) = (u(), u());
+            ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+        };
+        let mut p = vec![0f32; lora.n];
+        for il in 0..eng.cfg.n_phys {
+            for (j, &(i, o)) in lora.dims.iter().enumerate() {
+                let (oa, ob) = lora.off[il][j];
+                for x in &mut p[oa..oa + rank * i] {
+                    *x = normal() / (i as f32).sqrt();
+                }
+                for x in &mut p[ob..ob + o * rank] {
+                    *x = normal() * 0.01;
+                }
+            }
+        }
+        lora.upload(&eng.gpu, &p)?;
+        let mut tr = inkling_engine::train::Trainer::new(&eng, n, Some(lora))?;
+        println!("trainer buffers {:.2} GiB, free VRAM {:.2} GiB", tr.vram_bytes() as f64 / (1u64 << 30) as f64, eng.gpu.free_vram()? as f64 / (1u64 << 30) as f64);
+        tr.set_sequence(&tokens, &vec![true; n], None)?;
+        let t0 = Instant::now();
+        let loss = tr.step()?;
+        eng.gpu.sync()?;
+        println!("loss {loss:.5}; forward + backward {:.2} s", t0.elapsed().as_secs_f64());
+        let l = tr.lora.as_ref().unwrap();
+        let g = eng.gpu.read_f32(l.g.ptr, l.n)?;
+        let dir = std::path::Path::new(dir);
+        std::fs::create_dir_all(dir)?;
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(dir.join("lora.bin"), bytes(&p))?;
+        std::fs::write(dir.join("grad.bin"), bytes(&g))?;
+        std::fs::write(dir.join("tokens.bin"), tokens.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        std::fs::write(dir.join("routes.bin"), tr.routes()?.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        std::fs::write(dir.join("meta.json"), format!("{{\"rank\": {rank}, \"scale\": 2.0, \"loss\": {loss}, \"tokens\": {n}}}"))?;
+        return Ok(());
+    }
+    let mut tr = inkling_engine::train::Trainer::new(&eng, n, None)?;
+    println!("trainer buffers {:.2} GiB, free VRAM {:.2} GiB", tr.vram_bytes() as f64 / (1u64 << 30) as f64, eng.gpu.free_vram()? as f64 / (1u64 << 30) as f64);
+    tr.set_sequence(&tokens, &vec![true; n], None)?;
+    let t0 = Instant::now();
+    tr.forward()?;
+    eng.gpu.sync()?;
+    let tf = t0.elapsed().as_secs_f64();
+    let lg = tr.logits()?;
+    let nv = eng.cfg.n_vocab_unpadded;
+    let nvr = ref_logits.shape[1];
+    let (mut kl_sum, mut kl_max, mut agree) = (0f64, 0f64, 0usize);
+    for t in 0..n {
+        let a = &lg[t * nv..(t + 1) * nv];
+        let r = &ref_logits.data[t * nvr..t * nvr + nv];
+        let lse = |x: &[f32]| {
+            let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln()
+        };
+        let (la, lr) = (lse(a), lse(r));
+        let kl: f64 = r.iter().zip(a).map(|(&rv, &av)| {
+            let lp = rv as f64 - lr;
+            lp.exp() * (lp - (av as f64 - la))
+        }).sum();
+        kl_sum += kl;
+        kl_max = kl_max.max(kl);
+        let am = |x: &[f32]| x.iter().enumerate().max_by(|p, q| p.1.total_cmp(q.1)).unwrap().0;
+        agree += (am(a) == am(r)) as usize;
+    }
+    println!("{n} tokens: forward {:.2} s; KL mean {:.5} max {:.4}; top-1 {:.1}%", tf, kl_sum / n as f64, kl_max, 100.0 * agree as f64 / n as f64);
     Ok(())
 }
 

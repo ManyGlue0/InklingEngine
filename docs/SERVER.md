@@ -32,10 +32,11 @@ OpenAI client or chat UI at it.
   `tool_calls` with `finish_reason: "tool_calls"`. Control-token strings typed inside messages stay plain text.
 - **Request fields:**
   - `tools`, and `tool_choice: "none"`;
-  - `reasoning_effort`: `none`, `low`, `medium`, `high`, `max`, or a number in 0–0.99 (default 0.9);
+  - `reasoning_effort`: `none`, `low`, `medium`, `high`, `max`, or a number in 0–0.99 (default 0.9). `none` (or 0)
+    skips the reasoning: the model answers at once. Without reasoning it calls offered tools much less reliably (it
+    tends to describe the call instead), so agents should use `low` or a small `thinking_token_budget`;
   - `thinking_token_budget`: the most reasoning tokens before the server closes the reasoning and the model answers
-    (default `--reasoning-budget`, unlimited). Reasoning that resumes afterwards ends the request with
-    `finish_reason: "length"`. The loop guard also closes reasoning that starts repeating itself word for word, which
+    or calls an offered tool (default `--reasoning-budget`, unlimited); the reasoning cannot reopen. The loop guard also closes reasoning that starts repeating itself word for word, which
     the model can do at temperatures of 0 to 0.2 on long open-ended tasks. For agent and coding work,
     `reasoning_effort` `medium` or `low` thinks much less than the default;
   - `response_format`: `json_schema` (the answer follows `json_schema.schema`) or `json_object`, enforced by token

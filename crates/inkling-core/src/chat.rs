@@ -81,6 +81,9 @@ fn effort_value(effort: Option<&Value>) -> Result<String> {
 pub struct Rendered {
     pub text: String,
     pub user: Vec<std::ops::Range<usize>>,
+    /// each assistant message: from its first `<|message_model|>` through `<|content_model_end_sampling|>` (what the
+    /// model itself generates; training puts the loss there)
+    pub model: Vec<std::ops::Range<usize>>,
 }
 
 impl Rendered {
@@ -177,6 +180,7 @@ pub fn render_prompt(messages: &[Value], tools: Option<&[Value]>, reasoning_effo
             out.u(body);
             out.t("<|end_message|>");
         };
+        let turn_start = out.text.len();
         let tool_calls = get(msg, "tool_calls").and_then(Value::as_array).filter(|a| !a.is_empty());
         let reasoning = get(msg, "reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty());
         if role == "assistant" {
@@ -250,6 +254,7 @@ pub fn render_prompt(messages: &[Value], tools: Option<&[Value]>, reasoning_effo
                 out.t("<|end_message|>");
             }
             out.t("<|content_model_end_sampling|>");
+            out.model.push(turn_start..out.text.len());
         }
     }
     if !effort_emitted {

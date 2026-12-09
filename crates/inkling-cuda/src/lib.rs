@@ -276,6 +276,7 @@ unsafe impl DeviceRepr for MixArgs {}
 pub enum Arg {
     Ptr(u64),
     I32(i32),
+    I64(i64),
     F32(f32),
     Ptrs(Ptrs8),
     Mv(Mv4),
@@ -531,6 +532,7 @@ impl Gpu {
             match a {
                 Arg::Ptr(p) => l.arg(p),
                 Arg::I32(v) => l.arg(v),
+                Arg::I64(v) => l.arg(v),
                 Arg::F32(v) => l.arg(v),
                 Arg::Ptrs(v) => l.arg(v),
                 Arg::Mv(v) => l.arg(v),
